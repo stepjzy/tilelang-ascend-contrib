@@ -635,10 +635,22 @@ private:
         }
       }
 
-      // E1: a UB -> UB copy whose destination is replicated must read a
-      // replicated source as well; a GM -> UB copy producing a replicated
-      // destination already runs at full width (the skip set keeps the GM
-      // side free of vid offsets) and needs no propagation.
+      // UB -> UB copies carry the replicate semantics in both directions:
+      //
+      // Producer direction (destination already replicated): the source
+      // must be replicated as well, otherwise the copy's halved source
+      // region only fills half of the replicated destination.
+      //
+      // Consumer direction (source replicated, e.g. a broadcast row that
+      // is also copied elsewhere): the destination must be replicated as
+      // well. Otherwise the pass halves the destination allocation and
+      // its region while the source region stays full-width, and every
+      // vid copies the same front half into its own half of the
+      // destination (measured: a [K] source copied to a [K] buffer
+      // produced the front half duplicated into both halves of the GM
+      // output). A GM -> UB copy producing a replicated destination
+      // already runs at full width (the skip set keeps the GM side free
+      // of vid offsets) and needs no propagation.
       void HandleCopyProducer(const CallNode *op) {
         const CallNode *src_region = op->args[0].as<CallNode>();
         const CallNode *dst_region = op->args[1].as<CallNode>();
@@ -657,16 +669,45 @@ private:
         }
         const Buffer &src_buf = src_load->buffer;
         const Buffer &dst_buf = dst_load->buffer;
-        if (!dst_buf.defined() || !reduction_.IsUbBuffer(dst_buf) ||
-            reduction_.buffers_skip_vid_reduction_.count(dst_buf) == 0) {
+        if (!src_buf.defined() || !dst_buf.defined()) {
           return;
         }
-        if (src_buf.defined() && reduction_.IsUbBuffer(src_buf) &&
-            reduction_.buffers_skip_vid_reduction_.count(src_buf) == 0) {
+
+        const bool src_replicated =
+            reduction_.IsUbBuffer(src_buf) &&
+            reduction_.buffers_skip_vid_reduction_.count(src_buf) > 0;
+        const bool dst_replicated =
+            reduction_.IsUbBuffer(dst_buf) &&
+            reduction_.buffers_skip_vid_reduction_.count(dst_buf) > 0;
+
+        if (dst_replicated && !src_replicated &&
+            reduction_.IsUbBuffer(src_buf)) {
+          // Producer direction.
           if (check_only_) {
             return;
           }
           reduction_.buffers_skip_vid_reduction_.insert(src_buf);
+          changed = true;
+          return;
+        }
+
+        if (src_replicated && reduction_.IsUbBuffer(dst_buf) &&
+            !dst_replicated && !reduction_.FirstDimIsOne(dst_buf)) {
+          // Consumer direction: a halved destination cannot accept a
+          // full-width source without mismatched region semantics.
+          if (check_only_) {
+            // The propagation did not reach this copy (round cap): the
+            // mismatch would silently corrupt the destination halves.
+            LOG(FATAL) << "[ascend_vid_reduction] replicated buffer '"
+                       << src_buf->name << "' is copied into buffer '"
+                       << dst_buf->name
+                       << "' which is vid-halved: the copy's destination "
+                          "region halves while the source region stays "
+                          "full-width, so each vid would copy the same "
+                          "front half. Use threads=1 or restructure the "
+                          "copy.";
+          }
+          reduction_.buffers_skip_vid_reduction_.insert(dst_buf);
           changed = true;
         }
       }

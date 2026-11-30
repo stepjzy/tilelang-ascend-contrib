@@ -1035,5 +1035,48 @@ def test_vid_reduction_broadcast_first_dim_one_1d(setup_random_seed, threads):
     torch.testing.assert_close(out.cpu(), g.cpu(), rtol=1e-2, atol=1e-2)
 
 
+# ============================================================
+# 15) Replicated broadcast source also consumed by a UB -> UB copy
+#
+# A broadcast-replicated source that is additionally copied into
+# another UB buffer must replicate that destination too: the pass
+# otherwise halves the destination allocation and its copy region
+# while the source region stays full-width, and every vid copies
+# the same front half into its own half of the destination
+# (measured before the fix: a [K] source produced the front half
+# duplicated into both halves of the GM output). With the
+# destination replicated, the copy runs full-width on both vids
+# and the GM write-back is an idempotent same-value store.
+# ============================================================
+
+
+def broadcast_src_also_copied(BS, K, threads):
+    @T.prim_func
+    def main(X: T.Tensor((K,), "float32"), O1: T.Tensor((BS, K), "float32"), O2: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            x_ub = T.alloc_shared((K,), "float32")
+            other_ub = T.alloc_shared((K,), "float32")
+            dst_ub = T.alloc_shared((BS, K), "float32")
+            T.copy(X, x_ub)
+            T.copy(x_ub, other_ub)
+            T.tile.broadcast(dst_ub, x_ub, axis=0)
+            T.copy(dst_ub, O1)
+            T.copy(other_ub, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_reduction_broadcast_src_also_copied(threads):
+    BS, K = 64, 32
+    func = tilelang.compile(broadcast_src_also_copied(BS, K, threads), out_idx=[1, 2], pass_configs=pass_configs, target="ascendc")
+    x = torch.arange(K, dtype=torch.float32).npu()
+    o1, o2 = func(x)
+    torch.npu.synchronize()
+    ref = torch.arange(K, dtype=torch.float32)
+    torch.testing.assert_close(o2.cpu(), ref, rtol=0, atol=0)
+    torch.testing.assert_close(o1.cpu(), ref.unsqueeze(0).expand(BS, K), rtol=1e-2, atol=1e-2)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
