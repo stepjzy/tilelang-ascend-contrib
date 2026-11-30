@@ -1078,5 +1078,133 @@ def test_vid_reduction_broadcast_src_also_copied(threads):
     torch.testing.assert_close(o1.cpu(), ref.unsqueeze(0).expand(BS, K), rtol=1e-2, atol=1e-2)
 
 
+# ============================================================
+# 16) Same-shape broadcast into a first-dimension-one destination
+#
+# A [1] -> [1] same-shape broadcast consuming a replicated source
+# is conflict-free: the destination never halves (first dimension
+# one), so both vids copy the identical scalar. Previously the
+# same-shape check rejected this even though nothing halves.
+# ============================================================
+
+
+def broadcast_1d_one_same_shape(threads):
+    @T.prim_func
+    def main(G: T.Tensor((1,), "float32"), O1: T.Tensor((1,), "float32"), O2: T.Tensor((1,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            src1 = T.alloc_shared((1,), "float32")
+            mid_ub = T.alloc_shared((1,), "float32")
+            dst2 = T.alloc_shared((1,), "float32")
+            T.copy(G, src1)
+            T.tile.broadcast(mid_ub, src1, axis=0)
+            T.tile.broadcast(dst2, mid_ub, axis=0)
+            T.copy(mid_ub, O1)
+            T.copy(dst2, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_reduction_broadcast_1d_one_same_shape(setup_random_seed, threads):
+    func = tilelang.compile(broadcast_1d_one_same_shape(threads), out_idx=[1, 2], pass_configs=pass_configs, target="ascendc")
+    g = torch.randn(1).npu()
+    o1, o2 = func(g)
+    torch.npu.synchronize()
+    torch.testing.assert_close(o1.cpu(), g.cpu(), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(o2.cpu(), g.cpu(), rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 17) axis=1 broadcast consuming a replicated source is rejected
+#
+# A true axis=1 broadcast ([M, 1] -> [M, N]) reads its own row
+# segment from the source when the destination halves, but a
+# replicated source is full-width and its trailing row extent
+# never halves, so every vid reads the same front rows and the
+# output rows are misplaced (measured with an arange source:
+# 512/1024 elements wrong). Refuse with a precise diagnostic.
+# The threads=1 baseline shows the pattern is otherwise valid.
+# ============================================================
+
+
+def broadcast_axis1_replicated_src(K, threads):
+    @T.prim_func
+    def main(X: T.Tensor((K,), "float32"), O1: T.Tensor((K, K), "float32"), O2: T.Tensor((K, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            mid_ub = T.alloc_shared((K,), "float32")
+            dst1 = T.alloc_shared((K, K), "float32")
+            dst2 = T.alloc_shared((K, K), "float32")
+            T.copy(X, mid_ub)
+            T.tile.broadcast(dst1, mid_ub, axis=0)
+            T.tile.broadcast(dst2, mid_ub, axis=1)
+            T.copy(dst1, O1)
+            T.copy(dst2, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_reduction_broadcast_axis1_replicated_src_rejected(threads):
+    K = 32
+    if threads == 1:
+        func = tilelang.compile(broadcast_axis1_replicated_src(K, threads), out_idx=[1, 2], pass_configs=pass_configs, target="ascendc")
+        x = torch.arange(K, dtype=torch.float32).npu()
+        o1, o2 = func(x)
+        torch.npu.synchronize()
+        ref = torch.arange(K, dtype=torch.float32)
+        torch.testing.assert_close(o1.cpu(), ref.unsqueeze(0).expand(K, K), rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(o2.cpu(), ref.unsqueeze(1).expand(K, K), rtol=1e-2, atol=1e-2)
+    else:
+        with pytest.raises(tvm.error.TVMError, match="axis=1 broadcast"):
+            tilelang.compile(broadcast_axis1_replicated_src(K, threads), out_idx=[1, 2], pass_configs=pass_configs, target="ascendc")
+
+
+# ============================================================
+# 18) Partial-region UB -> UB copy of a replicated source
+#
+# Copying a slice of a replicated broadcast source into the same
+# slice of another buffer is safe: both buffers stay full-width,
+# the region is untouched (both sides skip the fold path), every
+# vid copies the identical slice, and the GM write-back of the
+# skip-set destination is the idempotent full-width store.
+# Covers equal-offset and different-offset region pairs.
+# ============================================================
+
+
+def broadcast_src_partial_region_copy(BS, K, threads, same_offset):
+    lo, hi = (8, 24) if same_offset else (0, 16)
+    dlo = lo if same_offset else 16
+
+    @T.prim_func
+    def main(X: T.Tensor((K,), "float32"), O1: T.Tensor((BS, K), "float32"), O2: T.Tensor((16,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            x_ub = T.alloc_shared((K,), "float32")
+            other_ub = T.alloc_shared((K,), "float32")
+            dst_ub = T.alloc_shared((BS, K), "float32")
+            T.copy(X, x_ub)
+            T.copy(x_ub[lo:hi], other_ub[dlo : dlo + 16])
+            T.tile.broadcast(dst_ub, x_ub, axis=0)
+            T.copy(dst_ub, O1)
+            T.copy(other_ub[dlo : dlo + 16], O2)
+
+    return main
+
+
+@pytest.mark.parametrize("same_offset", [True, False])
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_reduction_broadcast_src_partial_region_copy(setup_random_seed, threads, same_offset):
+    BS, K = 64, 32
+    func = tilelang.compile(
+        broadcast_src_partial_region_copy(BS, K, threads, same_offset), out_idx=[1, 2], pass_configs=pass_configs, target="ascendc"
+    )
+    x = torch.arange(K, dtype=torch.float32).npu()
+    o1, o2 = func(x)
+    torch.npu.synchronize()
+    lo = 8 if same_offset else 0
+    ref2 = torch.arange(lo, lo + 16, dtype=torch.float32)
+    torch.testing.assert_close(o1.cpu(), torch.arange(K, dtype=torch.float32).unsqueeze(0).expand(BS, K), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(o2.cpu(), ref2, rtol=1e-2, atol=1e-2)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

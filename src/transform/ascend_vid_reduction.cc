@@ -713,9 +713,17 @@ private:
       }
 
       // A same-shape broadcast (copy semantics) whose source is
-      // replicated cannot be split: the destination halves while the
-      // source stays full, so the per-vid halves copy the wrong rows.
-      // Refuse instead of emitting inconsistent shapes.
+      // replicated cannot be split when its destination halves: the
+      // destination halves while the source stays full, so the per-vid
+      // halves copy the wrong rows. Two earlier over-rejections are now
+      // excluded:
+      //  - Only the first dimension was compared, so a true axis=1
+      //    broadcast ([M, 1] -> [M, N], where the first dimension is the
+      //    non-broadcast axis) also matched and was rejected even though
+      //    it is a real broadcast, not a copy.
+      //  - A destination whose first dimension is provably 1 never halves
+      //    (NeedsVidReduction), so a same-shape broadcast into it is
+      //    conflict-free; both vids copy the identical row.
       void HandleBroadcastConsistency(const CallNode *op) {
         const auto *tmpl = op->args[0].as<StringImmNode>();
         if (tmpl == nullptr) {
@@ -731,24 +739,60 @@ private:
         if (op->args.size() <= src_extent_index) {
           return;
         }
-        const auto *src_e0 = op->args[src_extent_index].as<IntImmNode>();
-        const auto *dst_e0 = op->args[dim_index + 1].as<IntImmNode>();
-        if (src_e0 == nullptr || dst_e0 == nullptr) {
-          return;
-        }
-        const bool same_shape = src_e0->value == dst_e0->value;
-        if (!same_shape) {
-          return;
+        // Compare every dimension: the broadcast is copy-shaped only when
+        // the normalized src and dst extents match exactly.
+        bool same_shape = true;
+        for (int64_t d = 0; d < dim; ++d) {
+          const auto *se = op->args[src_extent_index + d].as<IntImmNode>();
+          const auto *de = op->args[dim_index + 1 + d].as<IntImmNode>();
+          if (se == nullptr || de == nullptr || se->value != de->value) {
+            same_shape = false;
+            break;
+          }
         }
         Buffer src_buf = reduction_.ExtractUbBufferFromArg(op->args[2]);
-        if (src_buf.defined() &&
-            reduction_.buffers_skip_vid_reduction_.count(src_buf) > 0) {
+        Buffer dst_buf = reduction_.ExtractUbBufferFromArg(op->args[1]);
+        if (!src_buf.defined() ||
+            reduction_.buffers_skip_vid_reduction_.count(src_buf) == 0) {
+          return;
+        }
+        // Conflict only when the destination actually halves: not
+        // replicated and not first-dimension-one.
+        const bool dst_halves =
+            dst_buf.defined() && reduction_.IsUbBuffer(dst_buf) &&
+            reduction_.buffers_skip_vid_reduction_.count(dst_buf) == 0 &&
+            !reduction_.FirstDimIsOne(dst_buf);
+        if (!dst_halves) {
+          return;
+        }
+        if (same_shape) {
           LOG(FATAL) << "[ascend_vid_reduction] buffer '" << src_buf->name
                      << "' is replicated but is consumed by a same-shape "
                         "(copy) broadcast whose destination is vid-halved: "
                         "each vid would copy the wrong half of the "
                         "replicated source. Use a true broadcast, drain "
                         "through GM, or use threads=1.";
+          return;
+        }
+        // True axis=1 broadcast ([M, 1] -> [M, N]): the first dimension is
+        // the non-broadcast (row) dimension, so the halved destination
+        // reads its own row segment from the source. A replicated source
+        // is full-width and its trailing row extent never halves, so
+        // every vid reads the same front rows and the output rows are
+        // misplaced (measured with an arange source: 512/1024 elements
+        // wrong). A true axis=0 broadcast is fine: its broadcast
+        // dimension is the first one and the single source row is shared
+        // by design.
+        const int axis =
+            reduction_.ParseTemplateInt(GetRef<StringImm>(tmpl), 2);
+        if (dim == 2 && axis == 1) {
+          LOG(FATAL) << "[ascend_vid_reduction] buffer '" << src_buf->name
+                     << "' is replicated but is consumed by an axis=1 "
+                        "broadcast whose destination is vid-halved: the "
+                        "destination reads its own row segment while the "
+                        "full-width source always provides the front rows, "
+                        "so the output rows are misplaced. Use an axis=0 "
+                        "broadcast, drain through GM, or use threads=1.";
         }
       }
 
@@ -756,10 +800,14 @@ private:
       bool check_only_;
     };
 
-    // The skip set grows monotonically and is bounded by the block's
-    // buffers, so the iteration always converges; the round cap only
-    // guards against pathological IR sizes.
-    for (int round = 0; round < 64; ++round) {
+    // The skip set grows monotonically and is bounded by the block's UB
+    // buffers, so a changed-driven loop is guaranteed to terminate: each
+    // round that reports progress inserted at least one new buffer, and
+    // there are only finitely many. A fixed round cap would instead reject
+    // legal deep producer chains (measured: a 66-level forward-order chain
+    // hit a 64-round cap and was rejected as "too deep" even though one
+    // more round would have converged it).
+    while (true) {
       ProducerVisitor visitor(*this, /*check_only=*/false);
       visitor(body);
       if (!visitor.changed) {
@@ -771,9 +819,6 @@ private:
         return;
       }
     }
-    LOG(FATAL) << "[ascend_vid_reduction] the replicate propagation did "
-                  "not converge within 64 rounds; the broadcast producer "
-                  "chain is too deep. Use threads=1.";
   }
 
   Stmt VisitStmt_(const BlockNode *op) override {
