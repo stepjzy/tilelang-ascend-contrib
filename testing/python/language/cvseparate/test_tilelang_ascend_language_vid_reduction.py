@@ -1269,55 +1269,6 @@ def test_vid_reduction_broadcast_order_independent(setup_random_seed, threads, c
 # ============================================================
 
 
-def deep_forward_chain(K, threads, depth=66):
-    # T.prim_func resolves its source through inspect, so the chain is
-    # generated into a temporary module file and imported.
-    import importlib.util
-    import tempfile
-    import os
-
-    body = "\n".join(f"            t{i} = T.alloc_shared((K,), 'float32')" for i in range(depth + 1))
-    adds = "\n".join(f"            T.tile.add(t{i}, t{i - 1}, const_ub)" for i in range(1, depth + 1))
-    src = (
-        "import tilelang\n"
-        "import tilelang.language as T\n"
-        f"BS, K = 64, {K}\n"
-        "pass_configs = {\n"
-        "    tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_COMBINE: True,\n"
-        "    tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_SYNC: True,\n"
-        "    tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: True,\n"
-        "    tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: True,\n"
-        "}\n"
-        "@tilelang.jit(out_idx=[1], pass_configs=pass_configs)\n"
-        "def chain(threads):\n"
-        "    @T.prim_func\n"
-        '    def main(X: T.Tensor((K,), "float32"), C: T.Tensor((K,), "float32"), O: T.Tensor((BS, K), "float32")):\n'
-        "        with T.Kernel(1, threads=threads, is_npu=True):\n"
-        "            t0 = T.alloc_shared((K,), 'float32')\n"
-        f"{body}\n"
-        "            const_ub = T.alloc_shared((K,), 'float32')\n"
-        "            dst = T.alloc_shared((BS, K), 'float32')\n"
-        "            T.copy(X, t0)\n"
-        "            T.copy(C, const_ub)\n"
-        f"{adds}\n"
-        f"            T.tile.broadcast(dst, t{depth}, axis=0)\n"
-        "            T.copy(dst, O)\n"
-        "    return main\n"
-    )
-    fd, path = tempfile.mkstemp(suffix=".py", prefix="deep_chain_")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(src)
-    spec = importlib.util.spec_from_file_location("deep_chain_mod", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    # The module file must outlive the returned JITKernel: T.prim_func
-    # resolves its source lazily through inspect, and deleting the file
-    # now makes kernel-cache serialization fail with
-    # "JITKernel object has no attribute 'script'". The temp directory
-    # is cleaned by the environment; the per-run prefix avoids clashes.
-    return mod.chain(threads)
-
-
 @pytest.mark.parametrize("threads", [2])
 def test_vid_reduction_deep_forward_chain_compiles(threads):
     import importlib.util
@@ -1327,6 +1278,7 @@ def test_vid_reduction_deep_forward_chain_compiles(threads):
     import tvm
 
     K = 32
+    BS = 64
     depth = 66
     # The chain is generated into a temp module file (T.prim_func resolves
     # its source through inspect, so exec-generated code cannot work) and
@@ -1367,12 +1319,38 @@ def test_vid_reduction_deep_forward_chain_compiles(threads):
     m = tilelang.transform.AscendInferBufferScope()(m)
     m = tilelang.transform.InjectTmpBuffer(target, plan_vid_reduction=True)(m)
     after = tilelang.transform.AscendVidReduction()(m)
-    text = str(after["chain_main"])
-    # The whole producer chain plus the const buffer must be replicated:
-    # no round-cap rejection, no partially propagated chain.
+    # Walk the actual post-transform TIR buffers: every chain buffer and
+    # the const buffer must be allocated at full width (first dim K, not
+    # K/2), which proves the whole REPLICATE chain survived the vid pass
+    # instead of merely appearing in the skip-set attribute string.
+    replicated = {}
+    blocks = []
+
+    def collect_blocks(stmt):
+        if isinstance(stmt, tvm.tir.BlockRealize):
+            blocks.append(stmt.block)
+            collect_blocks(stmt.block.body)
+        elif isinstance(stmt, tvm.tir.Block):
+            blocks.append(stmt)
+            collect_blocks(stmt.body)
+        elif hasattr(stmt, "body"):
+            collect_blocks(stmt.body)
+        elif isinstance(stmt, tvm.tir.SeqStmt):
+            for seq in stmt.seq:
+                collect_blocks(seq)
+
+    collect_blocks(after["chain_main"].body)
+    for blk in blocks:
+        for buf in blk.alloc_buffers:
+            replicated[buf.name] = [int(x) for x in buf.shape]
     for i in range(depth + 1):
-        assert f'"t{i}"' in text, f"t{i} not replicated"
-    assert '"const_ub"' in text, "const_ub not replicated"
+        name = f"t{i}"
+        assert name in replicated, f"{name} missing from alloc_buffers"
+        assert replicated[name] == [K], f"{name} shape {replicated[name]} != [{K}] (halved?)"
+    assert "const_ub" in replicated, "const_ub missing from alloc_buffers"
+    assert replicated["const_ub"] == [K], f"const_ub shape {replicated['const_ub']} != [{K}] (halved?)"
+    # The broadcast destination is the only vid-halved buffer: rows 64 -> 32.
+    assert replicated.get("dst") == [BS // 2, K], f"dst shape {replicated.get('dst')} != [{BS // 2}, {K}]"
 
 
 if __name__ == "__main__":
