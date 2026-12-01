@@ -548,11 +548,26 @@ private:
         if (reduction_.IsTileOp(call_op->name)) {
           HandleTileOp(op);
         } else if (call_op->name == "tl.ascend_reduce") {
-          HandleReduceProducer(op);
+          // Fatal diagnostics only run after the propagation converges:
+          // the rejection conditions are evaluated against the final skip
+          // set. During propagation the set is still growing, so a buffer
+          // that a later copy will replicate looks halved at the moment
+          // its consumer is visited, and statement order would decide
+          // between acceptance and rejection for semantically identical
+          // kernels (measured: swapping a copy and a same-shape broadcast
+          // flipped the compilation outcome).
+          if (check_only_) {
+            HandleReduceProducer(op);
+          }
         } else if (call_op->name == "tl.ascend_copy") {
           HandleCopyProducer(op);
         } else if (call_op->name == "tl.ascend_broadcast") {
-          HandleBroadcastConsistency(op);
+          // Same rule: the consistency rejection reads dst-in-skip state
+          // that the propagation may still be about to flip, so it must
+          // only run on the converged set (check_only=true).
+          if (check_only_) {
+            HandleBroadcastConsistency(op);
+          }
         }
         // Note: a true broadcast whose destination is replicated is legal -
         // the one-dimensional rule itself replicates the destination, and a

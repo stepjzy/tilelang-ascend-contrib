@@ -1206,5 +1206,174 @@ def test_vid_reduction_broadcast_src_partial_region_copy(setup_random_seed, thre
     torch.testing.assert_close(o2.cpu(), ref2, rtol=1e-2, atol=1e-2)
 
 
+# ============================================================
+# 19) Replicate-order independence: copy/broadcast statement order
+#
+# A buffer that obtains its REPLICATE membership through the
+# consumer-direction copy propagation must compile identically
+# regardless of whether the copy statement precedes or follows the
+# broadcast that consumes it. The consistency diagnostics run only
+# after the propagation converges (check_only phase): previously
+# the check ran during propagation, so the broadcast-first order
+# saw the destination before the copy replicated it and rejected
+# a kernel that the copy-first order accepted (measured:
+# bcast-first REJECTED, copy-first PASS, both threads=1 exact).
+# ============================================================
+
+
+def broadcast_order_chain(K, threads, copy_first):
+    @T.prim_func
+    def main(G: T.Tensor((1,), "float32"), O1: T.Tensor((K,), "float32"), O2: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            s1 = T.alloc_shared((1,), "float32")
+            V = T.alloc_shared((K,), "float32")
+            B = T.alloc_shared((K,), "float32")
+            T.copy(G, s1)
+            T.tile.broadcast(V, s1, axis=0)
+            if copy_first:
+                T.copy(V, B)
+                T.tile.broadcast(B, V, axis=0)
+            else:
+                T.tile.broadcast(B, V, axis=0)
+                T.copy(V, B)
+            T.copy(V, O1)
+            T.copy(B, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("copy_first", [True, False])
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_reduction_broadcast_order_independent(setup_random_seed, threads, copy_first):
+    K = 32
+    func = tilelang.compile(broadcast_order_chain(K, threads, copy_first), out_idx=[1, 2], pass_configs=pass_configs, target="ascendc")
+    g = torch.full((1,), 5.0).npu()
+    o1, o2 = func(g)
+    torch.npu.synchronize()
+    torch.testing.assert_close(o1.cpu(), torch.full((K,), 5.0), rtol=0, atol=0)
+    torch.testing.assert_close(o2.cpu(), torch.full((K,), 5.0), rtol=0, atol=0)
+
+
+# ============================================================
+# 20) Deep forward-order producer chain converges
+#
+# A forward-order chain (producer statements first, broadcast
+# last) backs off one propagation level per round, so a fixed
+# round cap rejects legal chains (measured: 66 levels hit the
+# former 64-round cap). The propagation loop is now
+# changed-driven with a monotone bounded skip set, which
+# guarantees termination without a cap. The chain's numeric
+# correctness is a pre-existing baseline matter (consecutive
+# add chains fail at threads=1 too); this test pins the compile
+# behavior: threads=2 must build with the whole chain replicated.
+# ============================================================
+
+
+def deep_forward_chain(K, threads, depth=66):
+    # T.prim_func resolves its source through inspect, so the chain is
+    # generated into a temporary module file and imported.
+    import importlib.util
+    import tempfile
+    import os
+
+    body = "\n".join(f"            t{i} = T.alloc_shared((K,), 'float32')" for i in range(depth + 1))
+    adds = "\n".join(f"            T.tile.add(t{i}, t{i - 1}, const_ub)" for i in range(1, depth + 1))
+    src = (
+        "import tilelang\n"
+        "import tilelang.language as T\n"
+        f"BS, K = 64, {K}\n"
+        "pass_configs = {\n"
+        "    tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_COMBINE: True,\n"
+        "    tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_SYNC: True,\n"
+        "    tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: True,\n"
+        "    tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: True,\n"
+        "}\n"
+        "@tilelang.jit(out_idx=[1], pass_configs=pass_configs)\n"
+        "def chain(threads):\n"
+        "    @T.prim_func\n"
+        '    def main(X: T.Tensor((K,), "float32"), C: T.Tensor((K,), "float32"), O: T.Tensor((BS, K), "float32")):\n'
+        "        with T.Kernel(1, threads=threads, is_npu=True):\n"
+        "            t0 = T.alloc_shared((K,), 'float32')\n"
+        f"{body}\n"
+        "            const_ub = T.alloc_shared((K,), 'float32')\n"
+        "            dst = T.alloc_shared((BS, K), 'float32')\n"
+        "            T.copy(X, t0)\n"
+        "            T.copy(C, const_ub)\n"
+        f"{adds}\n"
+        f"            T.tile.broadcast(dst, t{depth}, axis=0)\n"
+        "            T.copy(dst, O)\n"
+        "    return main\n"
+    )
+    fd, path = tempfile.mkstemp(suffix=".py", prefix="deep_chain_")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(src)
+    spec = importlib.util.spec_from_file_location("deep_chain_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # The module file must outlive the returned JITKernel: T.prim_func
+    # resolves its source lazily through inspect, and deleting the file
+    # now makes kernel-cache serialization fail with
+    # "JITKernel object has no attribute 'script'". The temp directory
+    # is cleaned by the environment; the per-run prefix avoids clashes.
+    return mod.chain(threads)
+
+
+@pytest.mark.parametrize("threads", [2])
+def test_vid_reduction_deep_forward_chain_compiles(threads):
+    import importlib.util
+    import os
+    import tempfile
+
+    import tvm
+
+    K = 32
+    depth = 66
+    # The chain is generated into a temp module file (T.prim_func resolves
+    # its source through inspect, so exec-generated code cannot work) and
+    # run through the vid pass pipeline directly instead of
+    # tilelang.compile: the JIT cache serializes kernel sources and cannot
+    # resolve generated modules, while the pipeline exercises exactly what
+    # this test pins - the propagation must converge and replicate the
+    # whole chain.
+    body = "\n".join(f"        t{i} = T.alloc_shared((K,), 'float32')" for i in range(depth + 1))
+    adds = "\n".join(f"        T.tile.add(t{i}, t{i - 1}, const_ub)" for i in range(1, depth + 1))
+    src = (
+        "import tilelang\n"
+        "import tilelang.language as T\n"
+        f"BS, K = 64, {K}\n"
+        "@T.prim_func\n"
+        'def chain_main(X: T.Tensor((K,), "float32"), C: T.Tensor((K,), "float32"), O: T.Tensor((BS, K), "float32")):\n'
+        f"    with T.Kernel(1, threads={threads}, is_npu=True):\n"
+        "        t0 = T.alloc_shared((K,), 'float32')\n"
+        f"{body}\n"
+        "        const_ub = T.alloc_shared((K,), 'float32')\n"
+        "        dst = T.alloc_shared((BS, K), 'float32')\n"
+        "        T.copy(X, t0)\n"
+        "        T.copy(C, const_ub)\n"
+        f"{adds}\n"
+        f"        T.tile.broadcast(dst, t{depth}, axis=0)\n"
+        "        T.copy(dst, O)\n"
+    )
+    fd, path = tempfile.mkstemp(suffix=".py", prefix="deep_chain_")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(src)
+    spec = importlib.util.spec_from_file_location("deep_chain_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    func = mod.chain_main
+
+    m = tvm.IRModule.from_expr(func)
+    target = tvm.target.Target({"kind": "llvm", "model": "ascendc"})
+    m = tilelang.transform.AscendInferBufferScope()(m)
+    m = tilelang.transform.InjectTmpBuffer(target, plan_vid_reduction=True)(m)
+    after = tilelang.transform.AscendVidReduction()(m)
+    text = str(after["chain_main"])
+    # The whole producer chain plus the const buffer must be replicated:
+    # no round-cap rejection, no partially propagated chain.
+    for i in range(depth + 1):
+        assert f'"t{i}"' in text, f"t{i} not replicated"
+    assert '"const_ub"' in text, "const_ub not replicated"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
