@@ -441,6 +441,18 @@ def AscendLowerParallelToVector():
     return _ffi_api.AscendLowerParallelToVector()  # type: ignore
 
 
+def VidDistributionAnalysis():
+    """Assign every UB buffer of a threads=2 kernel a distribution semantics.
+
+    The analysis builds the producer/consumer dependency graph over the
+    UB buffers and solves the split/replicate constraints with a worklist,
+    storing the result in the "vid_distribution" PrimFunc attribute. The
+    plan is the single source of truth consumed by InjectTmpBuffer,
+    AscendVidReduction and AscendWorkspaceReduction.
+    """
+    return tvm.get_global_func("tl.transform.VidDistributionAnalysis")()  # type: ignore
+
+
 def AscendVidReduction():
     """Reduction Vid for Ascend.
 

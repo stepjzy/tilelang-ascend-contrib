@@ -885,13 +885,28 @@ public:
                              const std::string &platform = "A3") {
     arith::Analyzer analyzer;
 
-    // Read buffers_skip_vid_reduction from PrimFunc attrs
+    // Read the VID distribution plan from PrimFunc attrs: every buffer
+    // that is not kSplit keeps its full width and its GM accesses stay
+    // free of vid offsets (the unified plan replaces the legacy
+    // buffers_skip_vid_reduction boolean set).
     std::unordered_set<std::string> skip_buffer_names;
     std::unordered_map<std::string, Array<PrimExpr>> buffer_shapes;
     if (f->attrs.defined()) {
       auto attrs_dict = f->attrs->dict;
 
-      // Read buffers_skip_vid_reduction
+      auto it_dist = attrs_dict.find("vid_distribution");
+      if (it_dist != attrs_dict.end()) {
+        auto dist_map = Downcast<Map<String, ObjectRef>>((*it_dist).second);
+        for (const auto &kv : dist_map) {
+          std::string sem = Downcast<String>(kv.second);
+          if (sem != "split") {
+            skip_buffer_names.insert(Downcast<String>(kv.first));
+          }
+        }
+      }
+
+      // Legacy attribute kept for backward compatibility with kernels
+      // compiled before the distribution plan existed.
       auto it_skip = attrs_dict.find("buffers_skip_vid_reduction");
       if (it_skip != attrs_dict.end()) {
         auto skip_array = Downcast<Array<String>>((*it_skip).second);
