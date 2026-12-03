@@ -316,6 +316,52 @@ private:
            sem == VidDistribution::kFullLocal;
   }
 
+  // Scan the body for explicit set/wait cross flag calls and return a
+  // free id in the 8-10 band (0-7 overlap the AscendSyncInsert event
+  // rotation). Combines CV's auto cross flags (allocated from 0 upward)
+  // cannot conflict: the injection happens after this pass, reads the
+  // same IR, and this function's explicit ids guide the reservation.
+  int AllocateMergeFlagId(const Stmt &body) const {
+    class ExplicitFlagCollector : public StmtExprVisitor {
+    public:
+      std::set<int> used;
+      void VisitExpr_(const CallNode *op) final {
+        const OpNode *call_op = op->op.as<OpNode>();
+        if (call_op != nullptr) {
+          int flag_index = -1;
+          if (call_op->name == "tl.ascend_set_cross_flag") {
+            flag_index = 1;
+          } else if (call_op->name == "tl.ascend_wait_cross_flag") {
+            flag_index = 0;
+          }
+          if (flag_index >= 0 &&
+              static_cast<int>(op->args.size()) > flag_index) {
+            if (const IntImmNode *flag =
+                    op->args[flag_index].as<IntImmNode>()) {
+              used.insert(static_cast<int>(flag->value));
+            }
+          }
+        }
+        StmtExprVisitor::VisitExpr_(op);
+      }
+    };
+
+    ExplicitFlagCollector collector;
+    collector(body);
+    for (int id = 10; id >= 8; --id) {
+      if (collector.used.count(id) == 0) {
+        return id;
+      }
+    }
+    // All three ids occupied: fail with a precise diagnostic rather than
+    // risking a silent conflict.
+    LOG(FATAL) << "[ascend_vid_reduction] no free cross-core flag id in "
+                  "the 8-10 band for the partial-reduction merge; explicit "
+                  "flags occupy all three. Reduce explicit flag usage or "
+                  "use threads=1.";
+    return -1;
+  }
+
   bool IsUbBuffer(const Buffer &buffer) const {
     if (buffer->data->type_annotation.defined()) {
       if (const auto *ptr_type =
@@ -385,11 +431,16 @@ private:
     }
 
     // Reserve the merge flag once a partial-reduction drain appears.
+    // The id is allocated dynamically (highest free in the 8-10 band,
+    // skipping ids used by explicit cross flags in this kernel) so that
+    // multiple merges share one id (idempotent barrier: each merge point
+    // sets and waits the same flag, which is safe because the barrier
+    // pairs are non-overlapping in program order).
     if (merge_flag_id_ == -1) {
       for (const Buffer &buffer : op->alloc_buffers) {
         if (IsUbBuffer(buffer) &&
             Semantics(buffer) == VidDistribution::kPartialReduction) {
-          merge_flag_id_ = 10;
+          merge_flag_id_ = AllocateMergeFlagId(op->body);
           break;
         }
       }
