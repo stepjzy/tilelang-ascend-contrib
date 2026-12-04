@@ -59,11 +59,19 @@
  *    - fill: args = [template, dst, value, size] — the destination is
  *      at args[1]; the fill overwrite guard applies to partial dsts.
  *
- *  Loop-carried partial: phase 2 is a single statement-order pass. A
- *  buffer read while clean and marked partial later inside a shared
- *  enclosing loop would re-execute the read with per-vid values under
- *  a stale safety decision — rejected with an explicit diagnostic.
- *  Straight-line code (producers precede consumers) never triggers it.
+ *  Path-dependent partial (loops + branches): phase 2 is a single
+ *  statement-order pass over the control-flow tree flattened into ops.
+ *  Every op records its enclosing loop chain and its then/else arm
+ *  chain. A partial marking is only DEFINITELY visible to a read when
+ *  the marking is textually before the read and the read sits inside
+ *  the marking's arm chain; it is NEVER visible when they sit in
+ *  opposite arms of a common conditional without a shared loop; every
+ *  other combination (opposite arms inside a shared loop, sibling
+ *  conditionals, a read after the join of the marking's conditional,
+ *  loop-carried re-execution) makes the buffer state path-dependent —
+ *  the read is rejected with an explicit diagnostic. Straight-line
+ *  code (producers precede every consumer) never triggers it, and the
+ *  scan is independent of the then/else visit order.
  *
  *  All partial-safety rejections are gated on threads > 1: with a
  *  single vid there is no cross-vid merge, so every pattern is
@@ -261,11 +269,15 @@ struct OpRecord {
   } kind;
   const CallNode *call = nullptr;
   // Identity (Var pointer) of every enclosing ForNode loop, outermost
-  // first. Used by the phase-2 loop-carried partial diagnostic: a buffer
-  // read while clean and marked partial later is only hazardous when
-  // the read and the marking share an enclosing loop (a later iteration
-  // re-executes the read with the partial value).
+  // first. Used by the phase-2 path-dependent partial diagnostic: a
+  // loop lets a later iteration re-execute a read after a marking.
   std::vector<const void *> loop_path;
+  // (IfThenElseNode pointer, arm) of every enclosing conditional, arm
+  // 0 = then and 1 = else. Two ops in opposite arms of a common
+  // conditional never co-execute; an arm-conditional partial marking
+  // must not become the definite state of a reader in the other arm or
+  // after the join.
+  std::vector<std::pair<const void *, int>> branch_path;
 };
 
 class StatementCollector : public StmtExprVisitor {
@@ -292,12 +304,27 @@ private:
     loop_stack_.pop_back();
   }
 
+  void VisitStmt_(const IfThenElseNode *op) final {
+    // Visit the arms manually so each records its arm identity; the
+    // condition carries no ops (conditions are BufferLoad/arithmetic
+    // expressions, not the tile/copy/broadcast/reduce intrinsics).
+    branch_stack_.emplace_back(op, 0);
+    this->VisitStmt(op->then_case);
+    branch_stack_.pop_back();
+    if (op->else_case.defined()) {
+      branch_stack_.emplace_back(op, 1);
+      this->VisitStmt(op->else_case.value());
+      branch_stack_.pop_back();
+    }
+  }
+
   void VisitExpr_(const CallNode *op) final {
     const OpNode *call_op = op->op.as<OpNode>();
     if (call_op != nullptr) {
       OpRecord rec;
       rec.call = op;
       rec.loop_path = loop_stack_;
+      rec.branch_path = branch_stack_;
       if (IsTileOpName(call_op->name)) {
         rec.kind = OpRecord::kTileOp;
         ops.push_back(rec);
@@ -317,6 +344,7 @@ private:
 
   std::function<bool(const Buffer &)> is_ub_;
   std::vector<const void *> loop_stack_;
+  std::vector<std::pair<const void *, int>> branch_stack_;
 };
 
 // --------------------------------------------------------------------------
@@ -840,7 +868,7 @@ private:
         break;
       }
     }
-    ValidateLoopCarriedPartial();
+    ValidatePathDependentPartial();
   }
 
   // True when two ops share at least one enclosing ForNode: a later
@@ -857,54 +885,145 @@ private:
     return false;
   }
 
-  // Loop-carried / branch-dependent partial diagnostic. Phase 2 is a
-  // single statement-order pass: a buffer that is READ while clean and
-  // MARKED partial at a later statement can only be re-read with the
-  // partial value when the read and the marking share an enclosing loop
-  // (a later loop iteration, or two branches of one loop body that the
-  // pass cannot order). The safety decision for that read was made on
-  // the clean state and is stale for the re-executions: reject rather
-  // than silently corrupt. In straight-line code producers precede
-  // every consumer, so this never fires.
-  void ValidateLoopCarriedPartial() {
-    if (threads_cnt_ <= 1) {
-      return; // No merge: re-executed reads are numerically correct.
-    }
-    for (const auto &read : reads_while_clean_) {
-      if (partial_buffers_.count(read.first) == 0) {
-        continue;
+  // True when every conditional guarding `sub` also guards `super` with
+  // the same arm: whenever `super` executes, the arm chain of `sub` was
+  // taken.
+  static bool
+  BranchPathSubset(const std::vector<std::pair<const void *, int>> &sub,
+                   const std::vector<std::pair<const void *, int>> &super) {
+    for (const auto &s : sub) {
+      bool found = false;
+      for (const auto &p : super) {
+        if (s.first == p.first && s.second == p.second) {
+          found = true;
+          break;
+        }
       }
-      const auto mark = partial_mark_ops_.find(read.first);
+      if (!found) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // True when the two ops sit in OPPOSITE arms of a common conditional:
+  // they never co-execute.
+  static bool MutuallyExclusiveBranches(const OpRecord &a,
+                                        const OpRecord &b) {
+    for (const auto &ba : a.branch_path) {
+      for (const auto &bb : b.branch_path) {
+        if (ba.first == bb.first && ba.second != bb.second) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Whether the partial marking recorded at op `mark_idx` is applicable
+  // to a read at op `read_idx`:
+  //
+  //   kNever: the marking cannot have executed before the read —
+  //     opposite arms of a common conditional without a shared loop, or
+  //     textually after the read without a shared loop (each statement
+  //     executes at most once, in order).
+  //
+  //   kDefinite: whenever the read executes, the marking has already
+  //     executed — textually before AND every conditional guarding the
+  //     marking also guards the read with the same arm (the read sits
+  //     in the marking's arm chain). With a shared loop, earlier
+  //     iterations of the same statement order also satisfy this.
+  //
+  //   kMaybe: the marking executes on some paths and not others
+  //     relative to the read — opposite arms inside a shared loop
+  //     (cross-iteration), a sibling conditional, or a read after the
+  //     join of the marking's conditional. The single statement-order
+  //     pass cannot decide the buffer's state for this read.
+  enum class MarkingVisibility { kNever, kDefinite, kMaybe };
+
+  MarkingVisibility MarkingVisibilityOf(size_t mark_idx,
+                                        size_t read_idx) const {
+    const OpRecord &m = ops_[mark_idx];
+    const OpRecord &r = ops_[read_idx];
+    if (mark_idx > read_idx) {
+      // Textually after the read: visible only through loop
+      // re-execution.
+      return SharesEnclosingLoop(m, r) ? MarkingVisibility::kMaybe
+                                       : MarkingVisibility::kNever;
+    }
+    if (MutuallyExclusiveBranches(m, r)) {
+      return SharesEnclosingLoop(m, r) ? MarkingVisibility::kMaybe
+                                       : MarkingVisibility::kNever;
+    }
+    return BranchPathSubset(m.branch_path, r.branch_path)
+               ? MarkingVisibility::kDefinite
+               : MarkingVisibility::kMaybe;
+  }
+
+  // The buffer's partial status AT THE CURRENT phase-2 op: definite
+  // markings only. Maybe-markings make the runtime state path-dependent
+  // and are rejected by ValidatePathDependentPartial after the pass.
+  bool EffectivePartial(const std::string &name) const {
+    auto it = partial_mark_ops_.find(name);
+    if (it == partial_mark_ops_.end()) {
+      return false;
+    }
+    for (size_t mark_idx : it->second) {
+      if (MarkingVisibilityOf(mark_idx, phase2_op_idx_) ==
+          MarkingVisibility::kDefinite) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Path-dependent partial diagnostic. Phase 2 is a single
+  // statement-order pass over a control-flow tree flattened into ops_.
+  // Any read whose buffer has a maybe-visible marking combines states
+  // from mutually exclusive paths (or loop iterations) that the pass
+  // cannot order: the read's safety decision cannot be proven for all
+  // executions, so reject instead of silently corrupting. Straight-line
+  // code (producers precede every consumer, no conditionals) never
+  // triggers this.
+  void ValidatePathDependentPartial() {
+    if (threads_cnt_ <= 1) {
+      return; // No merge: every path is numerically correct.
+    }
+    for (const auto &read : reads_) {
+      auto mark = partial_mark_ops_.find(read.first);
       if (mark == partial_mark_ops_.end()) {
         continue;
       }
       for (size_t read_idx : read.second) {
         for (size_t mark_idx : mark->second) {
-          if (SharesEnclosingLoop(ops_[read_idx], ops_[mark_idx])) {
+          if (MarkingVisibilityOf(mark_idx, read_idx) ==
+              MarkingVisibility::kMaybe) {
             LOG(FATAL)
                 << "[vid_distribution] buffer '" << read.first
-                << "' is consumed while it is not yet partial-reduction "
-                   "but becomes partial-reduction at a later statement "
-                   "inside the same loop: later iterations re-execute the "
-                   "consumer with per-vid partial values, which the "
+                << "' has a path-dependent partial-reduction state: it is "
+                   "marked partial at a statement that this reader is not "
+                   "provable to follow or exclude (loop-carried or "
+                   "branch-dependent control flow: opposite arms of a "
+                   "shared loop, a sibling conditional, or a read after "
+                   "the join of the marking's conditional). The "
                    "statement-order partial analysis cannot validate "
-                   "(loop-carried or branch-dependent partial). Drain the "
-                   "partial to GM between iterations, hoist the consumer "
-                   "out of the loop, or use threads=1.";
+                   "this read. Drain the partial to GM at the join, hoist "
+                   "the producer/consumer into the same arm, or use "
+                   "threads=1.";
           }
         }
       }
     }
   }
 
-  // Record a buffer read at the current phase-2 op while the buffer is
-  // NOT yet partial. Combined with the marking sites, this detects
-  // read-before-mark orderings that loops can re-execute.
-  void RecordCleanRead(const std::string &name) {
-    if (name.empty() || partial_buffers_.count(name) > 0) {
+  // Record a buffer read at the current phase-2 op (every read, not
+  // only reads of clean buffers: the post-pass visibility scan must be
+  // independent of the then/else visit order).
+  void RecordRead(const std::string &name) {
+    if (name.empty()) {
       return;
     }
-    reads_while_clean_[name].push_back(phase2_op_idx_);
+    reads_[name].push_back(phase2_op_idx_);
   }
 
   // Report an unsafe pattern. With a single vid there is no cross-vid
@@ -922,7 +1041,7 @@ private:
   // replicated buffers. Partial buffers are NOT value-identical (each
   // vid holds its own partial sum).
   bool IsValueIdenticalAcrossVids(const std::string &name) {
-    if (partial_buffers_.count(name) > 0) {
+    if (EffectivePartial(name)) {
       return false;
     }
     if (dim_one_.count(name) > 0) {
@@ -1014,7 +1133,7 @@ private:
 
     std::vector<bool> partial_flags;
     for (const std::string &in : ub_operands) {
-      partial_flags.push_back(partial_buffers_.count(in) > 0);
+      partial_flags.push_back(EffectivePartial(in));
     }
     size_t partial_count = 0;
     for (bool f : partial_flags) {
@@ -1180,24 +1299,24 @@ private:
     // only the overwrite guard below applies to it.
 
     for (const std::string &in : ub_operands) {
-      RecordCleanRead(in);
+      RecordRead(in);
     }
     if (op_name == "tl.ascend_axpy") {
-      RecordCleanRead(dst); // the accumulator is also a read
+      RecordRead(dst); // the accumulator is also a read
     }
 
     // The safety check passed: if any operand was partial, the output
     // distributes and is itself partial.
     bool any_partial = false;
     for (const std::string &in : ub_operands) {
-      if (partial_buffers_.count(in) > 0) {
+      if (EffectivePartial(in)) {
         any_partial = true;
         break;
       }
     }
     if (any_partial) {
       PromotePartial(dst);
-    } else if (partial_buffers_.count(dst) > 0) {
+    } else if (EffectivePartial(dst)) {
       // The op overwrites a partial destination with a value computed
       // from non-partial operands (fill writes a constant): the stale
       // partial would make the GM write-back merge the fresh value once
@@ -1218,8 +1337,8 @@ private:
     if (src.empty() || dst.empty()) {
       return;
     }
-    RecordCleanRead(src);
-    if (partial_buffers_.count(src) > 0) {
+    RecordRead(src);
+    if (EffectivePartial(src)) {
       // The destination broadcasts the source's per-vid value:
       //   same-shape: dst_v = src_v (copy semantics);
       //   axis=0:     dst_v = broadcast(src_v), and the merge sums
@@ -1229,7 +1348,7 @@ private:
       // In every case the merge reconstructs the logical total, so the
       // destination is partial.
       PromotePartial(dst);
-    } else if (partial_buffers_.count(dst) > 0) {
+    } else if (EffectivePartial(dst)) {
       // Overwriting a partial destination with a non-partial value
       // corrupts the merge: vid0 stores the fresh value and vid1 adds
       // its own copy (double-counted).
@@ -1255,19 +1374,24 @@ private:
     }
     const bool src_is_ub = buffers_.count(src_load->buffer) > 0;
     const bool dst_is_ub = buffers_.count(dst_load->buffer) > 0;
+    if (src_is_ub) {
+      // Record the source read even for GM destinations: the UB -> GM
+      // copy is the merge site, and a maybe-visible marking here means
+      // the merge decision itself is path-dependent.
+      RecordRead(src_load->buffer->name);
+    }
     if (!dst_is_ub) {
       return; // GM destination: the merge is keyed on the UB source.
     }
     const std::string &dst_name = dst_load->buffer->name;
     if (src_is_ub) {
       const std::string &src_name = src_load->buffer->name;
-      RecordCleanRead(src_name);
-      if (partial_buffers_.count(src_name) > 0) {
+      if (EffectivePartial(src_name)) {
         // UB -> UB copy: dst_v = src_v is the same per-vid
         // decomposition, so the destination is partial and its GM
         // write-back triggers the cross-vid merge.
         PromotePartial(dst_name);
-      } else if (partial_buffers_.count(dst_name) > 0) {
+      } else if (EffectivePartial(dst_name)) {
         FatalPartial(
             "[vid_distribution] copy overwrites the partial-reduction "
             "buffer '" +
@@ -1275,7 +1399,7 @@ private:
             "': the cross-vid merge would add the fresh value once "
             "per vid. Drain the partial to GM before overwriting.");
       }
-    } else if (partial_buffers_.count(dst_name) > 0) {
+    } else if (EffectivePartial(dst_name)) {
       // GM -> UB into a partial destination: same corruption.
       FatalPartial(
           "[vid_distribution] copy overwrites the partial-reduction "
@@ -1293,15 +1417,18 @@ private:
       return;
     }
     const int dim = ParseTemplateInt(GetRef<StringImm>(tmpl), 3);
-    if (dim != 0) {
-      return; // Row-local reduction: no partial semantics.
-    }
     std::string out = UbNameFromAccessPtr(op->args[1]);
     if (out.empty()) {
       return;
     }
     std::string in = UbNameFromAccessPtr(op->args[2]);
-    RecordCleanRead(in);
+    // Record the input read regardless of the reduce axis: a
+    // maybe-visible marking makes even a row-local reduce's input state
+    // path-dependent.
+    RecordRead(in);
+    if (dim != 0) {
+      return; // Row-local reduction: no partial semantics.
+    }
 
     // reduce(..., clear=False) accumulates onto the existing out value:
     // per-vid out_v' = out_v + p_v. When out is NOT itself partial, the
@@ -1322,7 +1449,7 @@ private:
         clear_flag = flag->value != 0;
       }
     }
-    if (!clear_flag && partial_buffers_.count(out) == 0) {
+    if (!clear_flag && !EffectivePartial(out)) {
       FatalPartial(
           "[vid_distribution] reduce(dim=0, clear=False) accumulates onto "
           "'" +
@@ -1343,7 +1470,7 @@ private:
     // vid compute the full result: marking the output partial would
     // double-count it at the merge.
     bool value_identical = false;
-    if (!in.empty() && partial_buffers_.count(in) == 0) {
+    if (!in.empty() && !EffectivePartial(in)) {
       if (dim_one_.count(in) > 0) {
         value_identical = true;
       } else {
@@ -1353,7 +1480,7 @@ private:
     }
     if (!value_identical) {
       PromotePartial(out);
-    } else if (partial_buffers_.count(out) > 0) {
+    } else if (EffectivePartial(out)) {
       // A value-identical input makes every vid produce the SAME full
       // result F. Writing it onto a buffer already marked partial (with
       // clear=True it overwrites, with clear=False it accumulates)
@@ -1409,9 +1536,9 @@ private:
   std::deque<size_t> op_worklist_;
   std::set<size_t> op_pending_;
 
-  // Phase-2 bookkeeping for the loop-carried partial diagnostic.
+  // Phase-2 bookkeeping for the path-dependent partial diagnostic.
   size_t phase2_op_idx_ = 0;
-  std::map<std::string, std::vector<size_t>> reads_while_clean_;
+  std::map<std::string, std::vector<size_t>> reads_;
   std::map<std::string, std::vector<size_t>> partial_mark_ops_;
 };
 

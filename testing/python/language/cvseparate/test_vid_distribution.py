@@ -1500,3 +1500,243 @@ def test_vid_partial_loop_carried(setup_random_seed, threads):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+# ============================================================
+# 24) Branch paths: mutually exclusive arms (no loop)
+# ============================================================
+
+
+def partial_branch_exclusive_consumer(BS, K, threads):
+    """then-arm produces the partial (reduce + in-arm GM write that
+    merges); else-arm consumes the SAME buffer as CLEAN — the arms never
+    co-execute, so the then marking must not decide the else consumer's
+    semantics (previously the linear pass falsely rejected the mixed
+    mul; with arm-aware visibility the marking is kNever for the else
+    reader)."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((BS, K), "float32"),
+        W: T.Tensor((K,), "float32"),
+        SEL: T.Tensor((8,), "int32"),
+        O: T.Tensor((K,), "float32"),
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            w_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((8,), "int32")
+            z_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.copy(W, w_ub)
+            T.copy(SEL, sel_ub)
+            T.tile.fill(r_ub, 2.0)
+            if sel_ub[0] == 0:
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+            else:
+                T.tile.mul(z_ub, r_ub, w_ub)
+                T.copy(z_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_branch_exclusive_consumer(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_branch_exclusive_consumer(BS, K, threads), out_idx=[3], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    w = torch.randn(K).npu()
+    sel0 = torch.zeros(8, dtype=torch.int32).npu()
+    sel1 = torch.ones(8, dtype=torch.int32).npu()
+    out = func(a, w, sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+    out = func(a, w, sel1)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), 2.0 * w.cpu(), rtol=1e-2, atol=1e-2)
+
+
+def partial_branch_swapped(BS, K, threads):
+    """Same shape with the arms swapped: the consumer runs in then
+    (visited first, before any marking exists) and the producer in else.
+    The visibility rules are symmetric in visit order, so the consumer
+    is still checked against the clean state and the kernel compiles."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((BS, K), "float32"),
+        W: T.Tensor((K,), "float32"),
+        SEL: T.Tensor((8,), "int32"),
+        O: T.Tensor((K,), "float32"),
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            w_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((8,), "int32")
+            z_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.copy(W, w_ub)
+            T.copy(SEL, sel_ub)
+            T.tile.fill(r_ub, 2.0)
+            if sel_ub[0] == 0:
+                T.tile.mul(z_ub, r_ub, w_ub)
+                T.copy(z_ub, O)
+            else:
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_branch_swapped(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_branch_swapped(BS, K, threads), out_idx=[3], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    w = torch.randn(K).npu()
+    sel0 = torch.zeros(8, dtype=torch.int32).npu()
+    sel1 = torch.ones(8, dtype=torch.int32).npu()
+    out = func(a, w, sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), 2.0 * w.cpu(), rtol=1e-2, atol=1e-2)
+    out = func(a, w, sel1)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 25) Loop + iteration-dependent branches: consume clean, produce
+#     partial, consume again — path-dependent, rejected at threads=2
+# ============================================================
+
+
+def partial_branch_loop_iteration(BS, K, threads):
+    """Inside one loop the consumer at i==0 reads r while clean, the
+    producer at i==1 marks it partial, and the consumer at i==2 reads it
+    as partial. The statement-order pass cannot order sibling
+    conditionals inside a loop: the read state is path-dependent and the
+    kernel is rejected at threads=2 (numerically correct at threads=1,
+    where no merge exists)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), W: T.Tensor((K,), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            w_ub = T.alloc_shared((K,), "float32")
+            z_ub = T.alloc_shared((K,), "float32")
+            s_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.copy(W, w_ub)
+            T.tile.fill(r_ub, 2.0)
+            for i in range(3):
+                if i == 0:
+                    T.tile.mul(z_ub, r_ub, w_ub)
+                if i == 1:
+                    T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                if i == 2:
+                    T.tile.add(s_ub, r_ub, r_ub)
+            T.copy(s_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_branch_loop_iteration(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+            tilelang.compile(partial_branch_loop_iteration(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_branch_loop_iteration(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    w = torch.randn(K).npu()
+    out = func(a, w)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0) * 2, rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 26) Nested loops + nested if/else
+# ============================================================
+
+
+def partial_nested_same_arm(BS, K, threads):
+    """Producer and consumer sit in the SAME arm chain (the consumer is
+    nested deeper: inner if inside the marking's arm, after the inner
+    loop): the marking is definitely visible to both the tile consumer
+    and the in-arm GM write, so the kernel compiles and the merge fires
+    inside the arm only."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), SEL: T.Tensor((8,), "int32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            s_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((8,), "int32")
+            T.copy(A, a_ub)
+            T.copy(SEL, sel_ub)
+            for _ in range(1):
+                if sel_ub[0] == 0:
+                    for _ in range(1):
+                        T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                    if sel_ub[0] == 0:
+                        T.tile.add(s_ub, r_ub, r_ub)
+                        T.copy(s_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_nested_same_arm(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_nested_same_arm(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    sel0 = torch.zeros(8, dtype=torch.int32).npu()
+    out = func(a, sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0) * 2, rtol=1e-2, atol=1e-2)
+
+
+def partial_nested_opposite_arms(BS, K, threads):
+    """Opposite arms of the SAME conditional inside a shared loop: the
+    j==0 marking and the j==1 reader are mutually exclusive within one
+    iteration, but the loop lets the next iteration re-execute the
+    reader after the marking — path-dependent, rejected at threads=2."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            s_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            for _ in range(2):
+                for j in range(2):
+                    if j == 0:
+                        T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                    else:
+                        T.tile.add(s_ub, r_ub, r_ub)
+            T.copy(s_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_nested_opposite_arms(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+            tilelang.compile(partial_nested_opposite_arms(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_nested_opposite_arms(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0) * 2, rtol=1e-2, atol=1e-2)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
