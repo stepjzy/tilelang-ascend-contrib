@@ -47,7 +47,23 @@
  *    - copy / broadcast: UB->UB copy and same-shape broadcast propagate
  *      partial to the destination (dst_v = src_v is the same
  *      decomposition). Overwriting a partial destination with a
- *      non-partial value corrupts the merge and is rejected.
+ *      non-partial value (copy, broadcast, fill, or any tile op with
+ *      non-partial operands) corrupts the merge and is rejected.
+ *    - muls/divs: the scalar may be a true constant (safe) or a
+ *      BufferLoad element of a UB buffer; the latter is validated with
+ *      the full mul/div operand rules (value-identical element,
+ *      divs denominator never partial).
+ *    - reduce(clear=False): accumulating onto a non-partial initial
+ *      value double-counts it at the merge (2*G + T); only
+ *      partial-onto-partial accumulation is allowed.
+ *    - fill: args = [template, dst, value, size] — the destination is
+ *      at args[1]; the fill overwrite guard applies to partial dsts.
+ *
+ *  Loop-carried partial: phase 2 is a single statement-order pass. A
+ *  buffer read while clean and marked partial later inside a shared
+ *  enclosing loop would re-execute the read with per-vid values under
+ *  a stale safety decision — rejected with an explicit diagnostic.
+ *  Straight-line code (producers precede consumers) never triggers it.
  *
  *  All partial-safety rejections are gated on threads > 1: with a
  *  single vid there is no cross-vid merge, so every pattern is
@@ -166,8 +182,12 @@ bool IsTileOpName(const std::string &name) {
 // i.e., the operation distributes over the per-vid partial sums.
 //
 // kPartialSafe: any partial operand -> output is partial (safe).
-//   - muls/divs (scalar C):
+//   - muls/divs with a TRUE scalar constant C:
 //       (p0*C) + (p1*C) == (p0+p1)*C           [scalar distributes]
+//     The BufferLoad form (a UB element as the scalar) is NOT safe by
+//     default: it is routed through the mul/div operand rules because
+//     a split buffer holds a different element per vid and a partial
+//     element is a partial denominator for divs.
 //
 // kPartialNeedsOperandCheck: safety depends on the operand layout.
 //   - add/sub (every UB operand partial, any classes):
@@ -240,6 +260,12 @@ struct OpRecord {
     kReduce,
   } kind;
   const CallNode *call = nullptr;
+  // Identity (Var pointer) of every enclosing ForNode loop, outermost
+  // first. Used by the phase-2 loop-carried partial diagnostic: a buffer
+  // read while clean and marked partial later is only hazardous when
+  // the read and the marking share an enclosing loop (a later iteration
+  // re-executes the read with the partial value).
+  std::vector<const void *> loop_path;
 };
 
 class StatementCollector : public StmtExprVisitor {
@@ -260,11 +286,18 @@ private:
     StmtExprVisitor::VisitStmt_(op);
   }
 
+  void VisitStmt_(const ForNode *op) final {
+    loop_stack_.push_back(op->loop_var.get());
+    StmtExprVisitor::VisitStmt_(op);
+    loop_stack_.pop_back();
+  }
+
   void VisitExpr_(const CallNode *op) final {
     const OpNode *call_op = op->op.as<OpNode>();
     if (call_op != nullptr) {
       OpRecord rec;
       rec.call = op;
+      rec.loop_path = loop_stack_;
       if (IsTileOpName(call_op->name)) {
         rec.kind = OpRecord::kTileOp;
         ops.push_back(rec);
@@ -283,6 +316,7 @@ private:
   }
 
   std::function<bool(const Buffer &)> is_ub_;
+  std::vector<const void *> loop_stack_;
 };
 
 // --------------------------------------------------------------------------
@@ -576,15 +610,21 @@ private:
   }
 
   void ApplyTileOp(const CallNode *op) {
-    std::string dst = UbNameFromAccessPtr(op->args[0]);
+    // tl.ascend_fill: args = [template, dst_ptr, value, size] — the
+    // destination is at args[1]; every other tile op uses args[0].
+    const OpNode *call_op = op->op.as<OpNode>();
+    const bool is_fill = call_op && call_op->name == "tl.ascend_fill";
+    std::string dst = UbNameFromAccessPtr(is_fill ? op->args[1] : op->args[0]);
     if (dst.empty()) {
       return;
     }
     std::vector<std::string> ub_operands;
-    for (size_t i = 1; i + 1 < op->args.size(); ++i) {
-      std::string in = UbNameFromAccessPtr(op->args[i]);
-      if (!in.empty()) {
-        ub_operands.push_back(in);
+    if (!is_fill) {
+      for (size_t i = 1; i + 1 < op->args.size(); ++i) {
+        std::string in = UbNameFromAccessPtr(op->args[i]);
+        if (!in.empty()) {
+          ub_operands.push_back(in);
+        }
       }
     }
     // Union for width coupling (split/full data flow).
@@ -782,7 +822,9 @@ private:
   // ----------------------------------------------------------------
 
   void PropagatePartialSafety() {
-    for (const OpRecord &rec : ops_) {
+    for (size_t i = 0; i < ops_.size(); ++i) {
+      phase2_op_idx_ = i;
+      const OpRecord &rec = ops_[i];
       switch (rec.kind) {
       case OpRecord::kTileOp:
         PartialTileOp(rec.call);
@@ -798,6 +840,71 @@ private:
         break;
       }
     }
+    ValidateLoopCarriedPartial();
+  }
+
+  // True when two ops share at least one enclosing ForNode: a later
+  // iteration of the shared loop re-executes the earlier op AFTER the
+  // later op has already run once.
+  static bool SharesEnclosingLoop(const OpRecord &a, const OpRecord &b) {
+    for (const void *la : a.loop_path) {
+      for (const void *lb : b.loop_path) {
+        if (la == lb) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Loop-carried / branch-dependent partial diagnostic. Phase 2 is a
+  // single statement-order pass: a buffer that is READ while clean and
+  // MARKED partial at a later statement can only be re-read with the
+  // partial value when the read and the marking share an enclosing loop
+  // (a later loop iteration, or two branches of one loop body that the
+  // pass cannot order). The safety decision for that read was made on
+  // the clean state and is stale for the re-executions: reject rather
+  // than silently corrupt. In straight-line code producers precede
+  // every consumer, so this never fires.
+  void ValidateLoopCarriedPartial() {
+    if (threads_cnt_ <= 1) {
+      return; // No merge: re-executed reads are numerically correct.
+    }
+    for (const auto &read : reads_while_clean_) {
+      if (partial_buffers_.count(read.first) == 0) {
+        continue;
+      }
+      const auto mark = partial_mark_ops_.find(read.first);
+      if (mark == partial_mark_ops_.end()) {
+        continue;
+      }
+      for (size_t read_idx : read.second) {
+        for (size_t mark_idx : mark->second) {
+          if (SharesEnclosingLoop(ops_[read_idx], ops_[mark_idx])) {
+            LOG(FATAL)
+                << "[vid_distribution] buffer '" << read.first
+                << "' is consumed while it is not yet partial-reduction "
+                   "but becomes partial-reduction at a later statement "
+                   "inside the same loop: later iterations re-execute the "
+                   "consumer with per-vid partial values, which the "
+                   "statement-order partial analysis cannot validate "
+                   "(loop-carried or branch-dependent partial). Drain the "
+                   "partial to GM between iterations, hoist the consumer "
+                   "out of the loop, or use threads=1.";
+          }
+        }
+      }
+    }
+  }
+
+  // Record a buffer read at the current phase-2 op while the buffer is
+  // NOT yet partial. Combined with the marking sites, this detects
+  // read-before-mark orderings that loops can re-execute.
+  void RecordCleanRead(const std::string &name) {
+    if (name.empty() || partial_buffers_.count(name) > 0) {
+      return;
+    }
+    reads_while_clean_[name].push_back(phase2_op_idx_);
   }
 
   // Report an unsafe pattern. With a single vid there is no cross-vid
@@ -883,7 +990,24 @@ private:
                                 const std::string &dst,
                                 const std::vector<std::string> &ub_operands,
                                 const CallNode *call) {
-    PartialOpSafety safety = ClassifyPartialSafety(op_name);
+    // tl.ascend_muls/divs come in two forms. With a true scalar constant
+    // (dst = src * C) the constant distributes over the merge and the op
+    // is unconditionally safe. With a BufferLoad element as the scalar
+    // (dst = src * buf[k]) the frontend emits the same op name but
+    // args[2] is a UB access_ptr, and the buffer must satisfy exactly
+    // the mul/div operand rules: the element read per vid must be
+    // value-identical, and a partial element is a partial DENOMINATOR
+    // for divs. Route those calls through the mul/div analysis.
+    std::string semantics = op_name;
+    if (op_name == "tl.ascend_muls" || op_name == "tl.ascend_divs") {
+      if (ub_operands.size() >= 2) {
+        semantics = (op_name == "tl.ascend_muls") ? "tl.ascend_mul"
+                                                  : "tl.ascend_div";
+      } else {
+        return true; // true scalar constant
+      }
+    }
+    PartialOpSafety safety = ClassifyPartialSafety(semantics);
     if (safety == PartialOpSafety::kPartialSafe) {
       return true;
     }
@@ -914,8 +1038,8 @@ private:
     }
 
     // kPartialNeedsOperandCheck: op-specific analysis.
-    if (op_name == "tl.ascend_add" || op_name == "tl.ascend_sub" ||
-        op_name == "tl.ascend_axpy") {
+    if (semantics == "tl.ascend_add" || semantics == "tl.ascend_sub" ||
+        semantics == "tl.ascend_axpy") {
       // Linear ops: safe when EVERY UB operand is partial (for AXPY
       // this includes the read-modify-write dst accumulator). Each vid
       // computes f(p_v, q_v, ...); the merge sums the per-vid pieces:
@@ -935,7 +1059,7 @@ private:
           "threads=1.");
     }
 
-    if (op_name == "tl.ascend_cast") {
+    if (semantics == "tl.ascend_cast") {
       if (IsExactCast(call)) {
         return true;
       }
@@ -949,7 +1073,7 @@ private:
           "integer widening, CAST_NONE), or drain to GM first.");
     }
 
-    if (op_name == "tl.ascend_mul") {
+    if (semantics == "tl.ascend_mul") {
       if (partial_count >= 2) {
         return FatalPartial(
             "[vid_distribution] tile op '" + op_name +
@@ -985,7 +1109,7 @@ private:
                           "partial-reduction inputs.");
     }
 
-    if (op_name == "tl.ascend_div") {
+    if (semantics == "tl.ascend_div") {
       // dst = src0 / src1: division is linear in the numerator only.
       //   (n0/C) + (n1/C) == (n0+n1)/C   when C is value-identical
       //   (C/p0) + (C/p1) != C/(p0+p1)   a partial denominator never
@@ -1022,30 +1146,44 @@ private:
   void PartialTileOp(const CallNode *op) {
     const OpNode *call_op = op->op.as<OpNode>();
     std::string op_name = call_op ? call_op->name : "";
-    std::string dst = UbNameFromAccessPtr(op->args[0]);
+    // tl.ascend_fill: args = [template, dst_ptr, value, size] — the
+    // destination is at args[1] and the value is a scalar (no UB
+    // operand to collect). Every other tile op uses args[0].
+    const bool is_fill = op_name == "tl.ascend_fill";
+    std::string dst = UbNameFromAccessPtr(is_fill ? op->args[1] : op->args[0]);
     if (dst.empty()) {
       return;
     }
     std::vector<std::string> ub_operands;
-    for (size_t i = 1; i + 1 < op->args.size(); ++i) {
-      std::string in = UbNameFromAccessPtr(op->args[i]);
-      if (!in.empty()) {
-        ub_operands.push_back(in);
+    if (!is_fill) {
+      for (size_t i = 1; i + 1 < op->args.size(); ++i) {
+        std::string in = UbNameFromAccessPtr(op->args[i]);
+        if (!in.empty()) {
+          ub_operands.push_back(in);
+        }
       }
-    }
-    if (ub_operands.empty()) {
-      return; // No UB inputs (e.g. fill): no partial semantics.
     }
 
     // AXPY reads its dst as the accumulator input: dst = a*src + dst.
-    // The dst's PRE-op value participates in the safety decision.
+    // The dst's PRE-op value participates in the safety decision and
+    // in the loop-carried read tracking.
     std::vector<std::string> check_operands = ub_operands;
     if (op_name == "tl.ascend_axpy") {
       check_operands.insert(check_operands.begin(), dst);
     }
 
-    if (!CheckPartialTileOpSafety(op_name, dst, check_operands, op)) {
+    if (!check_operands.empty() &&
+        !CheckPartialTileOpSafety(op_name, dst, check_operands, op)) {
       return; // Unsafe: rejected (fatal at threads>1); no propagation.
+    }
+    // fill (or an op with no resolvable UB inputs) has no operand check;
+    // only the overwrite guard below applies to it.
+
+    for (const std::string &in : ub_operands) {
+      RecordCleanRead(in);
+    }
+    if (op_name == "tl.ascend_axpy") {
+      RecordCleanRead(dst); // the accumulator is also a read
     }
 
     // The safety check passed: if any operand was partial, the output
@@ -1061,9 +1199,9 @@ private:
       PromotePartial(dst);
     } else if (partial_buffers_.count(dst) > 0) {
       // The op overwrites a partial destination with a value computed
-      // from non-partial operands: the stale partial would make the
-      // GM write-back merge the fresh value once per vid
-      // (double-counted), or sum half-computed split rows.
+      // from non-partial operands (fill writes a constant): the stale
+      // partial would make the GM write-back merge the fresh value once
+      // per vid (double-counted), or sum half-computed split rows.
       FatalPartial(
           "[vid_distribution] tile op '" + op_name +
           "' overwrites the partial-reduction buffer '" + dst +
@@ -1080,6 +1218,7 @@ private:
     if (src.empty() || dst.empty()) {
       return;
     }
+    RecordCleanRead(src);
     if (partial_buffers_.count(src) > 0) {
       // The destination broadcasts the source's per-vid value:
       //   same-shape: dst_v = src_v (copy semantics);
@@ -1122,6 +1261,7 @@ private:
     const std::string &dst_name = dst_load->buffer->name;
     if (src_is_ub) {
       const std::string &src_name = src_load->buffer->name;
+      RecordCleanRead(src_name);
       if (partial_buffers_.count(src_name) > 0) {
         // UB -> UB copy: dst_v = src_v is the same per-vid
         // decomposition, so the destination is partial and its GM
@@ -1161,6 +1301,40 @@ private:
       return;
     }
     std::string in = UbNameFromAccessPtr(op->args[2]);
+    RecordCleanRead(in);
+
+    // reduce(..., clear=False) accumulates onto the existing out value:
+    // per-vid out_v' = out_v + p_v. When out is NOT itself partial, the
+    // pre-existing value (e.g. a GM-loaded replicated constant G) is
+    // value-identical across vids and the merge adds it once per vid:
+    //   (G + p0) + (G + p1) == 2*G + T != G + T
+    // The modeled-safe case is out already partial: the merge sums the
+    // per-vid accumulations exactly (Q + P).
+    // args = [template, out, in, (tmp workspace), clear(bool), ...]:
+    // the clear flag sits right after the optional workspace.
+    const size_t clear_index =
+        (op->args.size() > 3 && op->args[3].as<CallNode>() != nullptr) ? 4
+                                                                        : 3;
+    bool clear_flag = true;
+    if (op->args.size() > clear_index) {
+      // tir.const(clear, "bool") lowers to a 1-bit IntImm.
+      if (const IntImmNode *flag = op->args[clear_index].as<IntImmNode>()) {
+        clear_flag = flag->value != 0;
+      }
+    }
+    if (!clear_flag && partial_buffers_.count(out) == 0) {
+      FatalPartial(
+          "[vid_distribution] reduce(dim=0, clear=False) accumulates onto "
+          "'" +
+          out +
+          "' which holds a non-partial initial value: each vid computes "
+          "(G + p_v) and the cross-vid merge double-counts G "
+          "((G+p0)+(G+p1) = 2*G+T != G+T). Accumulate onto an existing "
+          "partial-reduction result, or drain and reload at GM "
+          "boundaries.");
+      return;
+    }
+
     // The output holds per-vid partial sums iff the input is a genuine
     // per-vid decomposition: split rows (each vid reduces a distinct
     // row set, so sum_v reduce_v == reduce(total)) or itself partial
@@ -1179,6 +1353,21 @@ private:
     }
     if (!value_identical) {
       PromotePartial(out);
+    } else if (partial_buffers_.count(out) > 0) {
+      // A value-identical input makes every vid produce the SAME full
+      // result F. Writing it onto a buffer already marked partial (with
+      // clear=True it overwrites, with clear=False it accumulates)
+      // makes the merge add F once per vid: 2*F (clear=False: Q + 2*F)
+      // != the logical single F.
+      FatalPartial(
+          "[vid_distribution] reduce(dim=0) over the value-identical "
+          "(replicated / full-local) input '" +
+          in +
+          "' writes the full result into the already-partial buffer '" +
+          out +
+          "': every vid produces the same value and the cross-vid merge "
+          "would add it once per vid. Drain the partial to GM before "
+          "reusing the buffer, or keep the output non-partial.");
     }
   }
 
@@ -1187,6 +1376,7 @@ private:
       return false;
     }
     partial_buffers_.insert(buffer);
+    partial_mark_ops_[buffer].push_back(phase2_op_idx_);
     return true;
   }
 
@@ -1218,6 +1408,11 @@ private:
   std::unordered_map<std::string, std::vector<size_t>> buffer_ops_;
   std::deque<size_t> op_worklist_;
   std::set<size_t> op_pending_;
+
+  // Phase-2 bookkeeping for the loop-carried partial diagnostic.
+  size_t phase2_op_idx_ = 0;
+  std::map<std::string, std::vector<size_t>> reads_while_clean_;
+  std::map<std::string, std::vector<size_t>> partial_mark_ops_;
 };
 
 } // namespace
