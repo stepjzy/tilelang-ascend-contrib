@@ -22,6 +22,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 import torch
+import tvm
 
 pass_configs = {
     tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_COMBINE: True,
@@ -485,11 +486,11 @@ def test_vid_order_independent(setup_random_seed, threads):
     ref = torch.arange(K, dtype=torch.float32).unsqueeze(0).expand(BS, K)
 
     results = []
-    for name, fn in [("a", order_a), ("b", order_b)]:
+    for fn in [order_a, order_b]:
         func = tilelang.compile(fn(K, threads), out_idx=[1, 2], pass_configs=pass_configs, target="ascendc")
         o1, o2 = func(g)
         torch.npu.synchronize()
-        torch.testing.assert_close(o1.cpu(), ref, rtol=1e-2, atol=1e2)
+        torch.testing.assert_close(o1.cpu(), ref, rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(o2.cpu(), g.cpu(), rtol=1e-2, atol=1e-2)
         # Check the distribution plan is the same.
         m = tvm.IRModule.from_expr(fn(K, threads))
@@ -545,6 +546,132 @@ def test_vid_decl_order_independent(setup_random_seed, threads):
         dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_distribution"].items()}
         results.append(dist)
     assert results[0] == results[1], f"decl-order plan differs: {results[0]} vs {results[1]}"
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
+
+
+# ============================================================
+# 13) Partial tile-op safety: mathematically correct vs rejected
+# ============================================================
+
+
+def partial_add_partial(BS, K, threads):
+    """dim0(p) + dim0(p) same class: (p0+p0) + (p1+p1) = 2*(p0+p1) = 2*T ✓"""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            scaled = T.alloc_shared((K,), "float32")
+            dst_ub = T.alloc_shared((BS, K), "float32")
+            T.copy(A, a_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.add(scaled, r_ub, r_ub)
+            T.tile.broadcast(dst_ub, scaled, axis=0)
+            T.copy(dst_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_add_partial(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_add_partial(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    ref = a.cpu().sum(0) * 2
+    torch.testing.assert_close(out.cpu(), ref.unsqueeze(0).expand(BS, K), rtol=1e-2, atol=1e-2)
+
+
+def partial_mul_replicated(BS, K, threads):
+    """dim0(p) * C (replicated): (p0*C) + (p1*C) = T*C ✓"""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), C: T.Tensor((K,), "float32"), O: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            c_ub = T.alloc_shared((K,), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            prod = T.alloc_shared((K,), "float32")
+            dst_ub = T.alloc_shared((BS, K), "float32")
+            T.copy(A, a_ub)
+            T.copy(C, c_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.mul(prod, r_ub, c_ub)
+            T.tile.broadcast(dst_ub, prod, axis=0)
+            T.copy(dst_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_mul_replicated(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_mul_replicated(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    c = torch.randn(K).npu()
+    out = func(a, c)
+    torch.npu.synchronize()
+    ref = a.cpu().sum(0) * c.cpu()
+    torch.testing.assert_close(out.cpu(), ref.unsqueeze(0).expand(BS, K), rtol=1e-2, atol=1e-2)
+
+
+def partial_add_replicated(BS, K, threads):
+    """dim0(p) + C (replicated): (p0+C)+(p1+C) = T+2C ≠ T+C — must reject."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), C: T.Tensor((K,), "float32"), O: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            c_ub = T.alloc_shared((K,), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            shifted = T.alloc_shared((K,), "float32")
+            dst_ub = T.alloc_shared((BS, K), "float32")
+            T.copy(A, a_ub)
+            T.copy(C, c_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.add(shifted, r_ub, c_ub)
+            T.tile.broadcast(dst_ub, shifted, axis=0)
+            T.copy(dst_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [2])
+def test_vid_partial_add_replicated_rejected(threads):
+    BS, K = 64, 32
+    with pytest.raises(tvm.error.TVMError, match="double-counted"):
+        tilelang.compile(partial_add_replicated(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+
+
+def partial_exp(BS, K, threads):
+    """exp(dim0(p)): exp(p0)+exp(p1) ≠ exp(p0+p1) — must reject."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            e_ub = T.alloc_shared((K,), "float32")
+            dst_ub = T.alloc_shared((BS, K), "float32")
+            T.copy(A, a_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.exp(e_ub, r_ub)
+            T.tile.broadcast(dst_ub, e_ub, axis=0)
+            T.copy(dst_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [2])
+def test_vid_partial_exp_rejected(threads):
+    BS, K = 64, 32
+    with pytest.raises(tvm.error.TVMError, match="non-distributive"):
+        tilelang.compile(partial_exp(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
 
 
 if __name__ == "__main__":

@@ -135,6 +135,73 @@ bool IsTileOpName(const std::string &name) {
   return tile_ops.count(name) > 0;
 }
 
+// Partial-reduction op safety classification.
+//
+// A tile op preserves partial semantics when:
+//   f(partial_0, ...) + f(partial_1, ...) == f(partial_0+partial_1, ...)
+// i.e., the operation distributes over the per-vid partial sums.
+//
+// kPartialSafe: any partial operand → output is partial (safe).
+//   - add/sub (binary, both UB operands in the SAME partial class):
+//     (p0+q0) + (p1+q1) == (p0+p1) + (q0+q1)  [distributes]
+//   - mul/div with exactly one partial and one replicated operand:
+//     (p0*C) + (p1*C) == (p0+p1)*C            [scalar distributes]
+//   - muls/divs (scalar): (p0*C) + (p1*C) == (p0+p1)*C
+//   - cast: type conversion commutes with addition.
+//   - axpy with all UB operands in the same partial class:
+//     (a*p0+b*q0) + (a*p1+b*q1) == a*T_p + b*T_q [linear combo]
+//
+// kPartialUnsafe: partial input → must reject (silent corruption).
+//   - add/sub with partial and replicated (different classes):
+//     (p0+C) + (p1+C) == T + 2*C != T + C      [C double-counted]
+//   - adds/subs (scalar +C): same double-counting.
+//   - mul/div with two distinct partial classes:
+//     (p0*q0) + (p1*q1) != (p0+p1)*(q0+q1)      [non-distributive]
+//   - exp/sqrt/relu/sin/cos/ln/abs/reciprocal/silu: nonlinear.
+//   - max/min/compare: nonlinear or order-dependent.
+//   - mul_add_dst: fused multiply-add is linear in one operand but not
+//     in the other; without knowing the operand roles statically, reject.
+//   - bitwise ops: nonlinear.
+//
+// kPartialIrrelevant: op has no UB inputs that could be partial
+//   (fill, rsqrt — unary on the src but partial-unsafe if nonlinear).
+enum class PartialOpSafety {
+  kPartialSafe,
+  kPartialUnsafe,
+  kPartialNeedsOperandCheck,
+};
+
+PartialOpSafety ClassifyPartialSafety(const std::string &op_name) {
+  // Scalar ops: dst = src * C or dst = src / C (C is a scalar, not a
+  // UB operand). These distribute over partial sums.
+  if (op_name == "tl.ascend_muls" || op_name == "tl.ascend_divs" ||
+      op_name == "tl.ascend_cast") {
+    return PartialOpSafety::kPartialSafe;
+  }
+  // Binary add/sub: safe ONLY when both UB operands are in the same
+  // partial class (or only one operand is UB and partial).
+  // Unsafe when partial + replicated from different classes (C
+  // double-counted).
+  if (op_name == "tl.ascend_add" || op_name == "tl.ascend_sub" ||
+      op_name == "tl.ascend_axpy") {
+    return PartialOpSafety::kPartialNeedsOperandCheck;
+  }
+  // Binary mul/div: safe when exactly one UB operand is partial and the
+  // other is replicated (scalar distributes). Unsafe when both partial
+  // from different classes or partial + split.
+  if (op_name == "tl.ascend_mul" || op_name == "tl.ascend_div") {
+    return PartialOpSafety::kPartialNeedsOperandCheck;
+  }
+  // Scalar add/sub of a constant: partial + C → C double-counted.
+  if (op_name == "tl.ascend_adds" || op_name == "tl.ascend_subs") {
+    return PartialOpSafety::kPartialUnsafe;
+  }
+  // All nonlinear and comparison ops: reject partial.
+  // max/min, exp, sqrt, relu, sin, cos, ln, abs, reciprocal, silu,
+  // compare, compare_scalar, leaky_relu, bitwise_*, mul_add_dst.
+  return PartialOpSafety::kPartialUnsafe;
+}
+
 struct OpRecord {
   enum Kind {
     kTileOp,
@@ -201,7 +268,6 @@ public:
       class_of_[b->name] = id;
       classes_.push_back({id, {b->name}});
       class_width_full_.push_back(false);
-      class_partial_.push_back(false);
     }
     BuildBufferOpIndex();
   }
@@ -278,7 +344,6 @@ private:
     classes_[ib].members.clear();
     // Merge class-level data-flow semantics (OR).
     class_width_full_[ia] = class_width_full_[ia] || class_width_full_[ib];
-    class_partial_[ia] = class_partial_[ia] || class_partial_[ib];
     return true;
   }
 
@@ -292,17 +357,16 @@ private:
   }
 
   bool PromotePartial(const std::string &buffer) {
-    int id = Find(buffer);
-    if (id < 0 || class_partial_[id]) {
+    if (partial_buffers_.count(buffer) > 0) {
       return false;
     }
-    class_partial_[id] = true;
+    partial_buffers_.insert(buffer);
     return true;
   }
 
   VidDistribution Compose(const std::string &buffer, int root_id) {
     // Priority: partial > dim_one (full_local) > width_full > split.
-    if (class_partial_[root_id]) {
+    if (partial_buffers_.count(buffer) > 0) {
       return VidDistribution::kPartialReduction;
     }
     if (dim_one_.count(buffer) > 0) {
@@ -483,26 +547,149 @@ private:
     }
   }
 
+  // Check whether a tile op with partial inputs is mathematically safe.
+  // Called BEFORE Union merges the operands into one class (so we can
+  // distinguish each operand's original partial status).
+  // Returns true when safe; LOG(FATAL) when unsafe.
+  bool CheckPartialTileOpSafety(const std::string &op_name,
+                                const std::string &dst,
+                                const std::vector<std::string> &ub_operands) {
+    PartialOpSafety safety = ClassifyPartialSafety(op_name);
+    if (safety == PartialOpSafety::kPartialSafe) {
+      return true;
+    }
+
+    // Collect each UB operand's partial status (pre-Union root classes).
+    std::vector<bool> partial_flags;
+    std::vector<int> partial_roots;
+    for (const std::string &in : ub_operands) {
+      int id = Find(in);
+      bool is_partial = partial_buffers_.count(in) > 0;
+      partial_flags.push_back(is_partial);
+      if (is_partial) {
+        partial_roots.push_back(id);
+      }
+    }
+    size_t partial_count = 0;
+    for (bool f : partial_flags) {
+      if (f)
+        ++partial_count;
+    }
+    if (partial_count == 0) {
+      return true; // No partial inputs; safety irrelevant.
+    }
+
+    if (safety == PartialOpSafety::kPartialUnsafe) {
+      LOG(FATAL) << "[vid_distribution] tile op '" << op_name
+                 << "' cannot preserve partial-reduction semantics: a dim=0 "
+                    "reduce output is consumed by a non-distributive "
+                    "operation. Drain the partial sums to GM and reload, or "
+                    "use a supported op (add/sub with same-class partials, "
+                    "mul/div with replicated, muls/divs, cast). Operand: '"
+                 << ub_operands[0] << "'. Use threads=1 for this pattern.";
+    }
+
+    // kPartialNeedsOperandCheck: op-specific analysis.
+    if (op_name == "tl.ascend_add" || op_name == "tl.ascend_sub" ||
+        op_name == "tl.ascend_axpy") {
+      // Add/sub/axpy: safe when ALL partial operands share the same root
+      // class (they are the same partial value, so f(p,p)+f(p',p') =
+      // f(p+p',p+p')). Unsafe when partial comes from one class and a
+      // replicated operand comes from a different class.
+      if (partial_count == partial_flags.size()) {
+        // All operands partial: check same root.
+        for (size_t i = 1; i < partial_roots.size(); ++i) {
+          if (partial_roots[i] != partial_roots[0]) {
+            LOG(FATAL)
+                << "[vid_distribution] tile op '" << op_name
+                << "' combines partial sums from different reduce outputs; "
+                   "add/sub of independent partials does not distribute. "
+                   "Drain to GM first or use threads=1.";
+          }
+        }
+        return true; // All same-class partials: safe.
+      }
+      // Mixed: partial + non-partial (replicated).
+      LOG(FATAL) << "[vid_distribution] tile op '" << op_name
+                 << "' combines a partial-reduction buffer with a "
+                    "replicated buffer: the replicated operand would be "
+                    "double-counted by the cross-vid merge. Drain the "
+                    "partial to GM first, or use threads=1.";
+    }
+
+    if (op_name == "tl.ascend_mul" || op_name == "tl.ascend_div") {
+      // Mul/div: safe when exactly one operand is partial and the other
+      // is replicated (scalar distributes). Unsafe when both partial
+      // (non-distributive) or partial + split.
+      if (partial_count == 1 && partial_flags.size() == 2) {
+        // One partial, one replicated: safe.
+        return true;
+      }
+      if (partial_count == 2) {
+        // Both partial: non-distributive.
+        LOG(FATAL) << "[vid_distribution] tile op '" << op_name
+                   << "' combines two partial-reduction buffers: "
+                      "multiplication/division does not distribute over "
+                      "addition. Drain to GM first or use threads=1.";
+      }
+      // Partial + split or other combination.
+      LOG(FATAL) << "[vid_distribution] tile op '" << op_name
+                 << "' combines a partial-reduction buffer with a split "
+                    "buffer: incompatible distributions. Use threads=1.";
+    }
+
+    return true; // Unreachable.
+  }
+
   void ApplyTileOp(const CallNode *op) {
     std::string dst = UbNameFromAccessPtr(op->args[0]);
     if (dst.empty()) {
       return;
     }
-    std::vector<std::string> changed;
+
+    // Collect UB operands BEFORE Union (to distinguish pre-merge partial
+    // status for the safety check).
+    std::vector<std::string> ub_operands;
     for (size_t i = 1; i + 1 < op->args.size(); ++i) {
       std::string in = UbNameFromAccessPtr(op->args[i]);
       if (!in.empty()) {
-        int before_a = Find(dst);
-        int before_b = Find(in);
-        if (Union(dst, in)) {
-          // Both classes merged: consumers of either need re-scheduling.
-          changed.push_back(dst);
-        }
+        ub_operands.push_back(in);
+      }
+    }
+
+    // Check partial safety BEFORE Union merges classes.
+    const OpNode *call_op = op->op.as<OpNode>();
+    std::string op_name = call_op ? call_op->name : "";
+    CheckPartialTileOpSafety(op_name, dst, ub_operands);
+
+    // Track whether any operand was partial pre-Union.
+    bool any_partial = false;
+    for (const std::string &in : ub_operands) {
+      if (partial_buffers_.count(in) > 0) {
+        any_partial = true;
+        break;
+      }
+    }
+
+    // Union for width coupling (split/full data flow).
+    std::vector<std::string> changed;
+    for (const std::string &in : ub_operands) {
+      if (Union(dst, in)) {
+        changed.push_back(dst);
       }
     }
     // dim_one is per-buffer; set it for the dst buffer only.
     if (FirstDimIsOne(dst)) {
       if (dim_one_.insert(dst).second) {
+        changed.push_back(dst);
+      }
+    }
+    // Explicit partial propagation: the safety check passed, so if any
+    // operand was partial, the output is also partial (distributes).
+    // This replaces the Union-based partial propagation that was
+    // incorrect for replicated operands coupled through Union.
+    if (any_partial) {
+      if (PromotePartial(dst)) {
         changed.push_back(dst);
       }
     }
@@ -559,18 +746,30 @@ private:
       // the broadcast destination stays kSplit and the merge never
       // fires, producing a half-sum instead of the total.
       if (!src.empty() && !dst.empty()) {
-        int src_id = Find(src);
-        if (src_id >= 0 && class_partial_[src_id]) {
+        if (partial_buffers_.count(src) > 0) {
           if (PromotePartial(dst)) {
             changed.push_back(dst);
           }
         }
       }
     }
-    // axis=1: naturally row-partitioned, no constraint. Partial
-    // propagation for axis=1 is not handled (a partial [M,1] source
-    // broadcasting to [M,N] per vid is an unusual pattern; the
-    // same-shape and axis=0 paths cover the common cases).
+    // axis=1: the broadcast output is row-partitioned (each vid owns
+    // its rows). If the source is partial (per-vid different values),
+    // the output is also per-vid different → partial propagates.
+    // Mathematical justification: broadcast_1(src, N) = src replicated
+    // to N columns. If src_0 != src_1 (per-vid partials):
+    //   vid0: broadcast_1(src_0, N), vid1: broadcast_1(src_1, N)
+    //   GM merge: broadcast_1(src_0, N) + broadcast_1(src_1, N)
+    //          = broadcast_1(src_0 + src_1, N) = broadcast_1(total, N) ✓
+    if (axis == 1 && src_e0->value > 1 && dst_e0->value > 1) {
+      if (!src.empty() && !dst.empty()) {
+        if (partial_buffers_.count(src) > 0) {
+          if (PromotePartial(dst)) {
+            changed.push_back(dst);
+          }
+        }
+      }
+    }
 
     // Per-buffer dim_one.
     for (const std::string *name : {&src, &dst}) {
@@ -685,7 +884,7 @@ private:
   std::unordered_map<std::string, int> class_of_;
   std::vector<ClassInfo> classes_;
   std::vector<bool> class_width_full_;
-  std::vector<bool> class_partial_;
+  std::set<std::string> partial_buffers_;
   std::set<std::string> dim_one_; // per-buffer, NOT class-level
 
   std::unordered_map<std::string, std::vector<size_t>> buffer_ops_;
