@@ -551,8 +551,26 @@ private:
           changed.push_back(src);
         }
       }
+      // Partial propagation: if the source holds per-vid partial sums
+      // (e.g. from a dim=0 reduce flowing through a tile-op chain),
+      // the broadcast output also holds per-vid values — each vid
+      // broadcasts its own partial to the full output, so the GM
+      // write-back must trigger the cross-vid merge. Without this,
+      // the broadcast destination stays kSplit and the merge never
+      // fires, producing a half-sum instead of the total.
+      if (!src.empty() && !dst.empty()) {
+        int src_id = Find(src);
+        if (src_id >= 0 && class_partial_[src_id]) {
+          if (PromotePartial(dst)) {
+            changed.push_back(dst);
+          }
+        }
+      }
     }
-    // axis=1: naturally row-partitioned, no constraint.
+    // axis=1: naturally row-partitioned, no constraint. Partial
+    // propagation for axis=1 is not handled (a partial [M,1] source
+    // broadcasting to [M,N] per vid is an unusual pattern; the
+    // same-shape and axis=0 paths cover the common cases).
 
     // Per-buffer dim_one.
     for (const std::string *name : {&src, &dst}) {

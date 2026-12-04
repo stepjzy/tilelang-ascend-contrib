@@ -306,7 +306,7 @@ def dim0_output_consumed_by_tile_add(BS, K, threads):
     survive into the consumer chain (the add output is also partial)."""
 
     @T.prim_func
-    def main(A: T.Tensor((BS, K), "float32"), X: T.Tensor((K,), "float32"), O: T.Tensor((BS, K), "float32")):
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((BS, K), "float32")):
         with T.Kernel(1, threads=threads, is_npu=True):
             a_ub = T.alloc_shared((BS, K), "float32")
             r_ub = T.alloc_shared((K,), "float32")
@@ -324,7 +324,7 @@ def dim0_output_consumed_by_tile_add(BS, K, threads):
 @pytest.mark.parametrize("threads", [1, 2])
 def test_vid_dim0_output_consumed_by_tile_add(setup_random_seed, threads):
     BS, K = 64, 32
-    func = tilelang.compile(dim0_output_consumed_by_tile_add(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    func = tilelang.compile(dim0_output_consumed_by_tile_add(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
     a = torch.randn(BS, K).npu()
     out = func(a)
     torch.npu.synchronize()
@@ -346,7 +346,7 @@ def gather_dst_multiple_consumers(BI, D, threads):
         O1: T.Tensor((BI, D), "float32"),
         O2: T.Tensor((BI, D), "float32"),
     ):
-        with T.Kernel(1, threads=threads, is_npu=True) as (cid):
+        with T.Kernel(1, threads=threads, is_npu=True):
             b_i = 0
             s_i = 0
             g_i = 0
@@ -411,6 +411,140 @@ def test_vid_ub_ub_copy_both_consumed(setup_random_seed, threads):
     ref = torch.arange(K, dtype=torch.float32).unsqueeze(0).expand(BS, K)
     torch.testing.assert_close(o1.cpu(), ref, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(o2.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
+
+
+# ============================================================
+# 10) dim_one does not propagate through Union: [1,K] and [64,K]
+#     coupled by a tile op must keep different semantics.
+# ============================================================
+
+
+# The [1,K] + [64,K] coupling scenario cannot occur in valid IR:
+# the frontend's tile.add assertion (src1.size >= dst.size) rejects
+# shape-mismatched operands, and same-shape broadcast / UB->UB copy
+# require matching first dimensions. dim_one is therefore safe as a
+# per-buffer property — it never co-exists with a Union partner that
+# has a different first dimension.
+
+
+# ============================================================
+# 11) Statement order independence: same kernel with copy/broadcast
+#     swapped must produce the same distribution plan.
+# ============================================================
+
+
+def order_a(K, threads):
+    """copy first, then broadcast."""
+
+    @T.prim_func
+    def main(G: T.Tensor((K,), "float32"), O1: T.Tensor((BS, K), "float32"), O2: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            src = T.alloc_shared((K,), "float32")
+            mid = T.alloc_shared((K,), "float32")
+            dst = T.alloc_shared((BS, K), "float32")
+            T.copy(G, src)
+            T.copy(src, mid)
+            T.tile.broadcast(dst, src, axis=0)
+            T.copy(dst, O1)
+            T.copy(mid, O2)
+
+    return main
+
+
+def order_b(K, threads):
+    """broadcast first, then copy (same data flow, different statement order)."""
+
+    @T.prim_func
+    def main(G: T.Tensor((K,), "float32"), O1: T.Tensor((BS, K), "float32"), O2: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            src = T.alloc_shared((K,), "float32")
+            mid = T.alloc_shared((K,), "float32")
+            dst = T.alloc_shared((BS, K), "float32")
+            T.copy(G, src)
+            T.tile.broadcast(dst, src, axis=0)
+            T.copy(src, mid)
+            T.copy(dst, O1)
+            T.copy(mid, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [2])
+def test_vid_order_independent(setup_random_seed, threads):
+    """Both orderings must produce the same distribution plan and the same
+    numerical results. This verifies the op-level worklist correctly
+    propagates constraints regardless of statement order."""
+    import tvm
+
+    K = 32
+    g = torch.arange(K, dtype=torch.float32).npu()
+    ref = torch.arange(K, dtype=torch.float32).unsqueeze(0).expand(BS, K)
+
+    results = []
+    for name, fn in [("a", order_a), ("b", order_b)]:
+        func = tilelang.compile(fn(K, threads), out_idx=[1, 2], pass_configs=pass_configs, target="ascendc")
+        o1, o2 = func(g)
+        torch.npu.synchronize()
+        torch.testing.assert_close(o1.cpu(), ref, rtol=1e-2, atol=1e2)
+        torch.testing.assert_close(o2.cpu(), g.cpu(), rtol=1e-2, atol=1e-2)
+        # Check the distribution plan is the same.
+        m = tvm.IRModule.from_expr(fn(K, threads))
+        m = tilelang.transform.AscendInferBufferScope()(m)
+        m2 = tvm.get_global_func("tl.transform.VidDistributionAnalysis")()(m)
+        dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_distribution"].items()}
+        results.append(dist)
+    assert results[0] == results[1], f"order-dependent plan: {results[0]} vs {results[1]}"
+
+
+# ============================================================
+# 12) Buffer declaration order: same kernel with buffers declared
+#     in different order must produce the same plan.
+# ============================================================
+
+
+def decl_order_a(K, threads):
+    @T.prim_func
+    def main(G: T.Tensor((K,), "float32"), O: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            src = T.alloc_shared((K,), "float32")
+            dst = T.alloc_shared((BS, K), "float32")
+            T.copy(G, src)
+            T.tile.broadcast(dst, src, axis=0)
+            T.copy(dst, O)
+
+    return main
+
+
+def decl_order_b(K, threads):
+    @T.prim_func
+    def main(G: T.Tensor((K,), "float32"), O: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            dst = T.alloc_shared((BS, K), "float32")
+            src = T.alloc_shared((K,), "float32")
+            T.copy(G, src)
+            T.tile.broadcast(dst, src, axis=0)
+            T.copy(dst, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [2])
+def test_vid_decl_order_independent(setup_random_seed, threads):
+    import tvm
+
+    K = 32
+    results = []
+    for fn in [decl_order_a, decl_order_b]:
+        m = tvm.IRModule.from_expr(fn(K, threads))
+        m = tilelang.transform.AscendInferBufferScope()(m)
+        m2 = tvm.get_global_func("tl.transform.VidDistributionAnalysis")()(m)
+        dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_distribution"].items()}
+        results.append(dist)
+    assert results[0] == results[1], f"decl-order plan differs: {results[0]} vs {results[1]}"
 
 
 if __name__ == "__main__":
