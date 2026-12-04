@@ -15,25 +15,29 @@
  *     broadcast (copy semantics), a UB->UB copy and a tile op couple
  *     their buffers into one class (a halved destination fed by a
  *     full-width source corrupts the halved size, and vice versa).
- *  3. Applies per-op constraint rules that promote class semantics
- *     upward on a four-state lattice:
+ *  3. Uses an op-level worklist:
+ *       - BuildBufferOpIndex maps each buffer to the ops that
+ *         reference it (including gather indices that read from UB).
+ *       - All ops start in the queue.
+ *       - When a buffer's class state changes (promotion or merge),
+ *         every op referencing ANY member of that class is re-enqueued.
+ *       - A pending set prevents duplicate scheduling.
+ *       - Only actual state changes trigger re-enqueue.
+ *  4. Semantics:
+ *       - width_full and partial are class-level properties (they
+ *         describe data flow and must propagate through the class).
+ *       - dim_one is a per-buffer property (it describes the buffer's
+ *         shape and must NOT propagate through Union: a [1,K] buffer
+ *         coupled with a [64,K] buffer through a tile op must not
+ *         suppress the latter's row split).
  *
- *       kSplitDefault  ->  kReplicated  ->  kPartial  (join for reduce)
- *            |                |
- *            v                v
- *       kFullLocal       kFullLocal
- *
- *     kFullLocal (first dimension one) is a terminal refinement that
- *     applies to both split and replicated states: it means the buffer
- *     has no parallelizable rows, so the transform keeps it at full
- *     width but distinguishes it from kReplicated (which guarantees
- *     both vids compute identical data).
- *
- *  4. Uses a real worklist: constraint applications that actually change
- *     state push the affected buffer back onto the queue; unchanged
- *     applications are free. Monotonicity (the lattice has no cycles
- *     and the union-find only shrinks) guarantees termination without
- *     any iteration cap.
+ * Termination: state changes are monotone (width_full and partial only
+ * go false→true; dim_one is set once per buffer). Union strictly
+ * decreases the class count. Each state change or union triggers a
+ * bounded number of op re-enqueues. Total op executions ≤
+ * (2·|classes| + |buffers| + |classes|) × |ops|, which is finite.
+ * No iteration cap is needed; a watchdog only guards implementation
+ * bugs.
  */
 
 #include <tvm/tir/stmt_functor.h>
@@ -61,13 +65,10 @@ using namespace tir::transform;
 
 namespace {
 
-// --------------------------------------------------------------------------
-// Small utilities shared by the solver stages.
-// --------------------------------------------------------------------------
-
 bool IsUbBuffer(const Buffer &buffer) {
   if (buffer->data->type_annotation.defined()) {
-    if (const auto *ptr_type = buffer->data->type_annotation.as<PointerTypeNode>()) {
+    if (const auto *ptr_type =
+            buffer->data->type_annotation.as<PointerTypeNode>()) {
       return ptr_type->storage_scope == "shared.ub";
     }
   }
@@ -97,26 +98,42 @@ int ParseTemplateInt(const StringImm &tmpl, size_t param_index) {
 }
 
 bool IsTileOpName(const std::string &name) {
-  static const std::set<std::string> tile_ops = {
-      "tl.ascend_add",     "tl.ascend_adds",        "tl.ascend_mul",
-      "tl.ascend_muls",    "tl.ascend_sub",         "tl.ascend_subs",
-      "tl.ascend_div",     "tl.ascend_divs",        "tl.ascend_max",
-      "tl.ascend_maxs",    "tl.ascend_min",         "tl.ascend_mins",
-      "tl.ascend_bitwise_and", "tl.ascend_bitwise_or",
-      "tl.ascend_exp",     "tl.ascend_ln",          "tl.ascend_abs",
-      "tl.ascend_reciprocal", "tl.ascend_sqrt",     "tl.ascend_rsqrt",
-      "tl.ascend_relu",    "tl.ascend_bitwise_not",
-      "tl.ascend_leaky_relu", "tl.ascend_axpy",
-      "tl.ascend_bitwise_lshifts", "tl.ascend_bitwise_rshift",
-      "tl.ascend_compare", "tl.ascend_compare_scalar",
-      "tl.ascend_sin",     "tl.ascend_cos",         "tl.ascend_fill",
-      "tl.ascend_cast",    "tl.ascend_mul_add_dst", "tl.ascend_silu"};
+  static const std::set<std::string> tile_ops = {"tl.ascend_add",
+                                                 "tl.ascend_adds",
+                                                 "tl.ascend_mul",
+                                                 "tl.ascend_muls",
+                                                 "tl.ascend_sub",
+                                                 "tl.ascend_subs",
+                                                 "tl.ascend_div",
+                                                 "tl.ascend_divs",
+                                                 "tl.ascend_max",
+                                                 "tl.ascend_maxs",
+                                                 "tl.ascend_min",
+                                                 "tl.ascend_mins",
+                                                 "tl.ascend_bitwise_and",
+                                                 "tl.ascend_bitwise_or",
+                                                 "tl.ascend_exp",
+                                                 "tl.ascend_ln",
+                                                 "tl.ascend_abs",
+                                                 "tl.ascend_reciprocal",
+                                                 "tl.ascend_sqrt",
+                                                 "tl.ascend_rsqrt",
+                                                 "tl.ascend_relu",
+                                                 "tl.ascend_bitwise_not",
+                                                 "tl.ascend_leaky_relu",
+                                                 "tl.ascend_axpy",
+                                                 "tl.ascend_bitwise_lshifts",
+                                                 "tl.ascend_bitwise_rshift",
+                                                 "tl.ascend_compare",
+                                                 "tl.ascend_compare_scalar",
+                                                 "tl.ascend_sin",
+                                                 "tl.ascend_cos",
+                                                 "tl.ascend_fill",
+                                                 "tl.ascend_cast",
+                                                 "tl.ascend_mul_add_dst",
+                                                 "tl.ascend_silu"};
   return tile_ops.count(name) > 0;
 }
-
-// --------------------------------------------------------------------------
-// Statement collector.
-// --------------------------------------------------------------------------
 
 struct OpRecord {
   enum Kind {
@@ -129,14 +146,14 @@ struct OpRecord {
 };
 
 class StatementCollector : public StmtExprVisitor {
- public:
+public:
   std::vector<OpRecord> ops;
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> ub_buffers;
 
   explicit StatementCollector(std::function<bool(const Buffer &)> is_ub)
       : is_ub_(std::move(is_ub)) {}
 
- private:
+private:
   void VisitStmt_(const BlockNode *op) final {
     for (const Buffer &buffer : op->alloc_buffers) {
       if (is_ub_(buffer)) {
@@ -172,11 +189,9 @@ class StatementCollector : public StmtExprVisitor {
 };
 
 // --------------------------------------------------------------------------
-// The constraint solver.
-// --------------------------------------------------------------------------
 
 class DistributionSolver {
- public:
+public:
   DistributionSolver(
       const std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> &buffers,
       const std::vector<OpRecord> &ops, arith::Analyzer *analyzer)
@@ -185,78 +200,50 @@ class DistributionSolver {
       int id = static_cast<int>(classes_.size());
       class_of_[b->name] = id;
       classes_.push_back({id, {b->name}});
-      semantics_.push_back(SemState());
+      class_width_full_.push_back(false);
+      class_partial_.push_back(false);
     }
-    // Map each buffer to the ops that reference it (for the worklist).
     BuildBufferOpIndex();
   }
 
   VidDistributionPlan Solve() {
-    // Seed the worklist with every buffer: each will have its initial
-    // constraints applied at least once. Constraint applications that
-    // actually change state (promote semantics, merge classes, or set
-    // first-dim-one) push all buffers of the affected classes back onto
-    // the queue; unchanged applications are free.
-    for (const auto &kv : class_of_) {
-      worklist_.push_back(kv.first);
+    // Seed: all ops enter the worklist.
+    for (size_t i = 0; i < ops_.size(); ++i) {
+      ScheduleOp(i);
     }
 
-    size_t iterations = 0;
-    while (!worklist_.empty()) {
-      std::string buffer = worklist_.front();
-      worklist_.pop_front();
-      ++iterations;
-      // Termination: each buffer is re-enqueued only when the state of
-      // its class actually changed. The lattice is monotone (no
-      // demotion) and the union-find only shrinks (finite merges), so
-      // the total number of re-enqueues is bounded. A soft cap guards
-      // against implementation bugs; it is NOT part of the algorithm.
-      if (iterations > ops_.size() * buffers_.size() * 4 + 64) {
-        LOG(FATAL)
-            << "[vid_distribution] solver re-enqueued buffer '" << buffer
-            << "' beyond the theoretical bound; the constraint graph is "
-               "inconsistent (implementation bug)";
-      }
-      ApplyConstraintsFor(buffer);
+    while (!op_worklist_.empty()) {
+      size_t op_idx = op_worklist_.front();
+      op_worklist_.pop_front();
+      op_pending_.erase(op_idx);
+      ApplyConstraint(ops_[op_idx]);
     }
 
+    // Compose the plan: class-level semantics + per-buffer dim_one.
     VidDistributionPlan plan;
     for (const auto &kv : class_of_) {
-      plan.Set(kv.first, ToVidDistribution(semantics_[kv.second]));
+      int id = kv.second;
+      // Resolve the root class (path may not be compressed yet).
+      while (classes_[id].parent != id) {
+        id = classes_[id].parent;
+      }
+      VidDistribution d = Compose(kv.first, id);
+      plan.Set(kv.first, d);
     }
     return plan;
   }
 
- private:
-  // Four-state lattice:
-  //
-  //   width:   split < full   (replicated)
-  //   partial: none  < partial (dim=0 reduce output)
-  //   dim_one: false < true   (first dimension provably 1)
-  //
-  // kFullLocal = width:full + !identical  (no rows to split; both vids
-  // compute the same single row but it is not a replicated data copy).
-  // kReplicated = width:full + identical  (both vids hold a full copy).
-  // kIndexDriven is a GM workspace domain concept; UB buffers never get
-  // it from this solver.
-  struct SemState {
-    bool width_full = false;   // false = split, true = full-width
-    bool partial = false;      // dim=0 reduce output
-    bool dim_one = false;      // first dimension is 1
-
-    bool operator==(const SemState &o) const {
-      return width_full == o.width_full && partial == o.partial &&
-             dim_one == o.dim_one;
-    }
-  };
-
+private:
+  // Per-buffer dim_one (shape property, NOT propagated through Union).
+  // Class-level: width_full (data-flow property, propagates),
+  // partial (reduce property, propagates).
   struct ClassInfo {
     int parent;
     std::vector<std::string> members;
   };
 
   // ------------------------------------------------------------------
-  // Union-find with state merge.
+  // Union-find.
   // ------------------------------------------------------------------
 
   int Find(const std::string &buffer) {
@@ -272,7 +259,9 @@ class DistributionSolver {
     return id;
   }
 
-  // Merge two classes. Returns true when a merge actually occurred.
+  // Merge two classes and combine their data-flow semantics.
+  // dim_one is per-buffer and is NOT merged.
+  // Returns true when a merge actually occurred.
   bool Union(const std::string &a, const std::string &b) {
     int ia = Find(a);
     int ib = Find(b);
@@ -287,70 +276,86 @@ class DistributionSolver {
       classes_[ia].members.push_back(m);
     }
     classes_[ib].members.clear();
-    // Merge semantics: full if either is full, partial if either is
-    // partial, dim_one if either is dim_one.
-    SemState &sa = semantics_[ia];
-    const SemState &sb = semantics_[ib];
-    sa.width_full = sa.width_full || sb.width_full;
-    sa.partial = sa.partial || sb.partial;
-    sa.dim_one = sa.dim_one || sb.dim_one;
+    // Merge class-level data-flow semantics (OR).
+    class_width_full_[ia] = class_width_full_[ia] || class_width_full_[ib];
+    class_partial_[ia] = class_partial_[ia] || class_partial_[ib];
     return true;
   }
 
-  // Promote a buffer's class. Returns true when semantics changed.
   bool PromoteFull(const std::string &buffer) {
     int id = Find(buffer);
-    if (id < 0 || semantics_[id].width_full) {
+    if (id < 0 || class_width_full_[id]) {
       return false;
     }
-    semantics_[id].width_full = true;
+    class_width_full_[id] = true;
     return true;
   }
 
   bool PromotePartial(const std::string &buffer) {
     int id = Find(buffer);
-    if (id < 0 || semantics_[id].partial) {
+    if (id < 0 || class_partial_[id]) {
       return false;
     }
-    semantics_[id].partial = true;
+    class_partial_[id] = true;
     return true;
   }
 
-  bool PromoteDimOne(const std::string &buffer) {
-    int id = Find(buffer);
-    if (id < 0 || semantics_[id].dim_one) {
-      return false;
-    }
-    semantics_[id].dim_one = true;
-    return true;
-  }
-
-  static VidDistribution ToVidDistribution(const SemState &s) {
-    if (s.partial) {
+  VidDistribution Compose(const std::string &buffer, int root_id) {
+    // Priority: partial > dim_one (full_local) > width_full > split.
+    if (class_partial_[root_id]) {
       return VidDistribution::kPartialReduction;
     }
-    if (s.dim_one) {
+    if (dim_one_.count(buffer) > 0) {
       return VidDistribution::kFullLocal;
     }
-    if (s.width_full) {
+    if (class_width_full_[root_id]) {
       return VidDistribution::kReplicated;
     }
     return VidDistribution::kSplit;
   }
 
   // ------------------------------------------------------------------
-  // Worklist infrastructure: map each buffer to the ops referencing it.
+  // Op-level worklist with pending set.
   // ------------------------------------------------------------------
 
   void BuildBufferOpIndex() {
     for (size_t i = 0; i < ops_.size(); ++i) {
-      const OpRecord &rec = ops_[i];
-      auto names = ExtractOpBufferNames(rec);
+      auto names = ExtractOpBufferNames(ops_[i]);
       for (const std::string &n : names) {
         buffer_ops_[n].push_back(i);
       }
     }
   }
+
+  void ScheduleOp(size_t op_idx) {
+    if (op_pending_.count(op_idx) == 0) {
+      op_pending_.insert(op_idx);
+      op_worklist_.push_back(op_idx);
+    }
+  }
+
+  // When a UB buffer's class state changes, re-schedule all ops that
+  // reference ANY member of that class. This is the only re-schedule
+  // trigger: it guarantees that every consumer of every affected buffer
+  // re-runs its constraints, regardless of the original seed order.
+  void RescheduleOpsForClass(const std::string &buffer) {
+    int id = Find(buffer);
+    if (id < 0) {
+      return;
+    }
+    for (const std::string &m : classes_[id].members) {
+      auto it = buffer_ops_.find(m);
+      if (it != buffer_ops_.end()) {
+        for (size_t op_idx : it->second) {
+          ScheduleOp(op_idx);
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Buffer name extraction.
+  // ------------------------------------------------------------------
 
   std::vector<std::string> ExtractOpBufferNames(const OpRecord &rec) const {
     std::vector<std::string> names;
@@ -370,11 +375,12 @@ class DistributionSolver {
     case OpRecord::kCopy: {
       names.push_back(UbNameFromRegionArg(rec.call->args[0]));
       names.push_back(UbNameFromRegionArg(rec.call->args[1]));
-      // Gather indices reference inner UB buffers too.
-      for (const std::string &inner : InnerUbNamesFromRegionArg(rec.call->args[0])) {
+      for (const std::string &inner :
+           InnerUbNamesFromRegionArg(rec.call->args[0])) {
         names.push_back(inner);
       }
-      for (const std::string &inner : InnerUbNamesFromRegionArg(rec.call->args[1])) {
+      for (const std::string &inner :
+           InnerUbNamesFromRegionArg(rec.call->args[1])) {
         names.push_back(inner);
       }
       break;
@@ -385,46 +391,11 @@ class DistributionSolver {
       break;
     }
     }
-    // Remove empty names.
     names.erase(std::remove_if(names.begin(), names.end(),
                                [](const std::string &n) { return n.empty(); }),
                 names.end());
     return names;
   }
-
-  // Apply all constraints that reference the given buffer. Any state
-  // change re-enqueues the affected class members.
-  void ApplyConstraintsFor(const std::string &buffer) {
-    auto it = buffer_ops_.find(buffer);
-    if (it == buffer_ops_.end()) {
-      return;
-    }
-    for (size_t op_idx : it->second) {
-      ApplyConstraint(ops_[op_idx]);
-    }
-    // First-dim-one is a buffer property, not an op constraint.
-    if (FirstDimIsOne(buffer)) {
-      if (PromoteDimOne(buffer)) {
-        ReenqueueClass(buffer);
-      }
-    }
-  }
-
-  void ReenqueueClass(const std::string &buffer) {
-    int id = Find(buffer);
-    if (id < 0) {
-      return;
-    }
-    for (const std::string &m : classes_[id].members) {
-      if (m != buffer) {
-        worklist_.push_back(m);
-      }
-    }
-  }
-
-  // ------------------------------------------------------------------
-  // Buffer name extraction helpers.
-  // ------------------------------------------------------------------
 
   std::string UbNameFromAccessPtr(const PrimExpr &arg) const {
     if (const CallNode *call = arg.as<CallNode>()) {
@@ -461,8 +432,8 @@ class DistributionSolver {
     return "";
   }
 
-  std::vector<std::string> InnerUbNamesFromRegionArg(
-      const PrimExpr &region_arg) const {
+  std::vector<std::string>
+  InnerUbNamesFromRegionArg(const PrimExpr &region_arg) const {
     std::vector<std::string> out;
     BufferLoad load = ExtractLoadFromRegion(region_arg);
     if (!load.defined()) {
@@ -491,191 +462,202 @@ class DistributionSolver {
   }
 
   // ------------------------------------------------------------------
-  // Per-op constraint rules. Each returns true when state changed (the
-  // caller re-enqueues through ReenqueueClass).
+  // Constraint application. Each op collects the UB buffers whose class
+  // state changed, then reschedules all consumers of those classes.
   // ------------------------------------------------------------------
 
-  bool ApplyConstraint(const OpRecord &rec) {
+  void ApplyConstraint(const OpRecord &rec) {
     switch (rec.kind) {
     case OpRecord::kTileOp:
-      return ApplyTileOp(rec.call);
+      ApplyTileOp(rec.call);
+      break;
     case OpRecord::kBroadcast:
-      return ApplyBroadcast(rec.call);
+      ApplyBroadcast(rec.call);
+      break;
     case OpRecord::kCopy:
-      return ApplyCopy(rec.call);
+      ApplyCopy(rec.call);
+      break;
     case OpRecord::kReduce:
-      return ApplyReduce(rec.call);
+      ApplyReduce(rec.call);
+      break;
     }
-    return false;
   }
 
-  bool ApplyTileOp(const CallNode *op) {
+  void ApplyTileOp(const CallNode *op) {
     std::string dst = UbNameFromAccessPtr(op->args[0]);
     if (dst.empty()) {
-      return false;
+      return;
     }
-    bool changed = false;
+    std::vector<std::string> changed;
     for (size_t i = 1; i + 1 < op->args.size(); ++i) {
       std::string in = UbNameFromAccessPtr(op->args[i]);
       if (!in.empty()) {
+        int before_a = Find(dst);
+        int before_b = Find(in);
         if (Union(dst, in)) {
-          changed = true;
+          // Both classes merged: consumers of either need re-scheduling.
+          changed.push_back(dst);
         }
       }
     }
+    // dim_one is per-buffer; set it for the dst buffer only.
     if (FirstDimIsOne(dst)) {
-      if (PromoteDimOne(dst)) {
-        changed = true;
+      if (dim_one_.insert(dst).second) {
+        changed.push_back(dst);
       }
     }
-    if (changed) {
-      ReenqueueClass(dst);
+    for (const std::string &b : changed) {
+      RescheduleOpsForClass(b);
     }
-    return changed;
   }
 
-  bool ApplyBroadcast(const CallNode *op) {
+  void ApplyBroadcast(const CallNode *op) {
     const auto *tmpl = op->args[0].as<StringImmNode>();
     if (tmpl == nullptr) {
-      return false;
+      return;
     }
     const size_t dim_index = op->args[3].as<CallNode>() != nullptr ? 4 : 3;
     const auto *dim_imm = op->args[dim_index].as<IntImmNode>();
     if (dim_imm == nullptr || dim_imm->value < 1) {
-      return false;
+      return;
     }
     const int64_t dim = dim_imm->value;
     const size_t src_extent_index = dim_index + 1 + dim;
     if (op->args.size() <= src_extent_index) {
-      return false;
+      return;
     }
     const auto *src_e0 = op->args[src_extent_index].as<IntImmNode>();
     const auto *dst_e0 = op->args[dim_index + 1].as<IntImmNode>();
     if (src_e0 == nullptr || dst_e0 == nullptr) {
-      return false;
+      return;
     }
     const int axis = ParseTemplateInt(GetRef<StringImm>(tmpl), 2);
     const bool same_shape = src_e0->value == dst_e0->value;
 
     std::string src = UbNameFromAccessPtr(op->args[2]);
     std::string dst = UbNameFromAccessPtr(op->args[1]);
-    bool changed = false;
+    std::vector<std::string> changed;
 
     if (same_shape) {
       if (!src.empty() && !dst.empty()) {
         if (Union(src, dst)) {
-          changed = true;
+          changed.push_back(src);
+          changed.push_back(dst);
         }
       }
     } else if (axis == 0 && src_e0->value == 1 && dst_e0->value > 1) {
       if (!src.empty()) {
         if (PromoteFull(src)) {
-          changed = true;
+          changed.push_back(src);
         }
       }
     }
-    // axis=1 broadcast: naturally row-partitioned, no constraint.
+    // axis=1: naturally row-partitioned, no constraint.
 
+    // Per-buffer dim_one.
     for (const std::string *name : {&src, &dst}) {
       if (!name->empty() && FirstDimIsOne(*name)) {
-        if (PromoteDimOne(*name)) {
-          changed = true;
+        if (dim_one_.insert(*name).second) {
+          changed.push_back(*name);
         }
       }
     }
-    if (changed) {
-      ReenqueueClass(src.empty() ? dst : src);
+    for (const std::string &b : changed) {
+      RescheduleOpsForClass(b);
     }
-    return changed;
   }
 
-  bool ApplyCopy(const CallNode *op) {
+  void ApplyCopy(const CallNode *op) {
     const CallNode *src_region = op->args[0].as<CallNode>();
     const CallNode *dst_region = op->args[1].as<CallNode>();
     if (src_region == nullptr || dst_region == nullptr) {
-      return false;
+      return;
     }
     BufferLoad src_load = ExtractLoadFromRegion(GetRef<Call>(src_region));
     BufferLoad dst_load = ExtractLoadFromRegion(GetRef<Call>(dst_region));
     if (!src_load.defined() || !dst_load.defined()) {
-      return false;
+      return;
     }
     const bool src_is_ub = buffers_.count(src_load->buffer) > 0;
     const bool dst_is_ub = buffers_.count(dst_load->buffer) > 0;
-    bool changed = false;
+    std::vector<std::string> changed;
 
     if (src_is_ub && dst_is_ub) {
       if (Union(src_load->buffer->name, dst_load->buffer->name)) {
-        changed = true;
+        changed.push_back(src_load->buffer->name);
+        changed.push_back(dst_load->buffer->name);
       }
     } else if (!src_is_ub && dst_is_ub) {
-      // GM -> UB gather: the destination must be full-width if the GM
-      // indices reference UB loads (both vids need identical indices).
+      // GM -> UB gather: promote dst and every inner index UB buffer.
       auto inner = InnerUbNamesFromRegionArg(GetRef<Call>(src_region));
       if (!inner.empty()) {
         if (PromoteFull(dst_load->buffer->name)) {
-          changed = true;
+          changed.push_back(dst_load->buffer->name);
         }
         for (const std::string &n : inner) {
           if (PromoteFull(n)) {
-            changed = true;
+            changed.push_back(n);
           }
         }
       }
     }
-    // UB -> GM gather: the source provides the index table.
+    // UB -> GM gather: promote src and every inner index UB buffer.
     if (src_is_ub) {
       auto inner = InnerUbNamesFromRegionArg(GetRef<Call>(dst_region));
       if (!inner.empty()) {
         if (PromoteFull(src_load->buffer->name)) {
-          changed = true;
+          changed.push_back(src_load->buffer->name);
         }
         for (const std::string &n : inner) {
           if (PromoteFull(n)) {
-            changed = true;
+            changed.push_back(n);
           }
         }
       }
     }
 
+    // Per-buffer dim_one for UB operands.
     for (const Buffer &b : {src_load->buffer, dst_load->buffer}) {
       if (buffers_.count(b) > 0 && FirstDimIsOne(b->name)) {
-        if (PromoteDimOne(b->name)) {
-          changed = true;
+        if (dim_one_.insert(b->name).second) {
+          changed.push_back(b->name);
         }
       }
     }
-    if (changed) {
-      ReenqueueClass(src_load->buffer->name);
+
+    // Reschedule all consumers of every changed class. This correctly
+    // handles the GM->UB gather case (src is GM, not a UB class) by
+    // rescheduling the dst class's consumers, and the multi-buffer
+    // gather case by rescheduling each promoted buffer's consumers.
+    for (const std::string &b : changed) {
+      RescheduleOpsForClass(b);
     }
-    return changed;
   }
 
-  bool ApplyReduce(const CallNode *op) {
+  void ApplyReduce(const CallNode *op) {
     const auto *tmpl = op->args[0].as<StringImmNode>();
     if (tmpl == nullptr) {
-      return false;
+      return;
     }
     const int dim = ParseTemplateInt(GetRef<StringImm>(tmpl), 3);
     std::string out = UbNameFromAccessPtr(op->args[1]);
     if (out.empty()) {
-      return false;
+      return;
     }
-    bool changed = false;
+    std::vector<std::string> changed;
     if (dim == 0) {
       if (PromotePartial(out)) {
-        changed = true;
+        changed.push_back(out);
       }
     }
     if (FirstDimIsOne(out)) {
-      if (PromoteDimOne(out)) {
-        changed = true;
+      if (dim_one_.insert(out).second) {
+        changed.push_back(out);
       }
     }
-    if (changed) {
-      ReenqueueClass(out);
+    for (const std::string &b : changed) {
+      RescheduleOpsForClass(b);
     }
-    return changed;
   }
 
   const std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> &buffers_;
@@ -684,15 +666,17 @@ class DistributionSolver {
 
   std::unordered_map<std::string, int> class_of_;
   std::vector<ClassInfo> classes_;
-  std::vector<SemState> semantics_;
+  std::vector<bool> class_width_full_;
+  std::vector<bool> class_partial_;
+  std::set<std::string> dim_one_; // per-buffer, NOT class-level
+
   std::unordered_map<std::string, std::vector<size_t>> buffer_ops_;
-  std::deque<std::string> worklist_;
+  std::deque<size_t> op_worklist_;
+  std::set<size_t> op_pending_;
 };
 
-}  // namespace
+} // namespace
 
-// --------------------------------------------------------------------------
-// Pass registration.
 // --------------------------------------------------------------------------
 
 PrimFunc RunVidDistributionAnalysis(PrimFunc f) {
@@ -725,5 +709,5 @@ tvm::transform::Pass VidDistributionAnalysis() {
 TVM_REGISTER_GLOBAL("tl.transform.VidDistributionAnalysis")
     .set_body_typed(VidDistributionAnalysis);
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

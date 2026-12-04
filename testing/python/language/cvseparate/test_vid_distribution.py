@@ -293,3 +293,125 @@ def test_vid_copy_only(setup_random_seed, threads):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# ============================================================
+# 9) Propagation correctness: consumers of a promoted buffer
+#    must re-run constraints regardless of seed order.
+# ============================================================
+
+
+def dim0_output_consumed_by_tile_add(BS, K, threads):
+    """dim=0 partial output feeding a tile op: partial semantics must
+    survive into the consumer chain (the add output is also partial)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), X: T.Tensor((K,), "float32"), O: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            scaled = T.alloc_shared((K,), "float32")
+            dst_ub = T.alloc_shared((BS, K), "float32")
+            T.copy(A, a_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.add(scaled, r_ub, r_ub)
+            T.tile.broadcast(dst_ub, scaled, axis=0)
+            T.copy(dst_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_dim0_output_consumed_by_tile_add(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(dim0_output_consumed_by_tile_add(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    ref = a.cpu().sum(0) * 2
+    got = out.cpu()
+    torch.testing.assert_close(got, ref.unsqueeze(0).expand(BS, K), rtol=1e-2, atol=1e-2)
+
+
+def gather_dst_multiple_consumers(BI, D, threads):
+    """GM→UB gather followed by two tile ops consuming the gathered data:
+    the promote from gather must reach both consumers. Uses a single
+    block so the output reference is deterministic."""
+    B, SKV, G = 1, 256, 1
+
+    @T.prim_func
+    def main(
+        KV: T.Tensor((B, SKV, G, D), "float32"),
+        IDX: T.Tensor((B, 4, G, BI), "int32"),
+        O1: T.Tensor((BI, D), "float32"),
+        O2: T.Tensor((BI, D), "float32"),
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True) as (cid):
+            b_i = 0
+            s_i = 0
+            g_i = 0
+            idx_ub = T.alloc_shared((BI,), "int32")
+            kv_ub = T.alloc_shared((D,), "float32")
+            kv2_ub = T.alloc_shared((D,), "float32")
+            T.copy(IDX[b_i, s_i, g_i, 0:BI], idx_ub)
+            for bi_i in range(BI):
+                T.copy(KV[b_i, idx_ub[bi_i], g_i, :D], kv_ub)
+                T.tile.mul(kv2_ub, kv_ub, kv_ub)
+                T.copy(kv_ub, O1[bi_i, :])
+                T.copy(kv2_ub, O2[bi_i, :])
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_gather_dst_multiple_consumers(setup_random_seed, threads):
+    BI, D = 8, 64
+    B, SKV, G = 1, 256, 1
+    func = tilelang.compile(gather_dst_multiple_consumers(BI, D, threads), out_idx=[2, 3], pass_configs=pass_configs, target="ascendc")
+    kv = torch.randn(B, SKV, G, D).npu()
+    idx = torch.randint(0, SKV, (B, 4, G, BI), dtype=torch.int32).npu()
+    o1, o2 = func(kv, idx)
+    torch.npu.synchronize()
+    idx_cpu = idx.cpu()
+    kv_cpu = kv.cpu()
+    ref1 = kv_cpu[0, idx_cpu[0, 0, 0, :], 0, :]
+    ref2 = ref1 * ref1
+    torch.testing.assert_close(o1.cpu(), ref1, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(o2.cpu(), ref2, rtol=1e-2, atol=1e-2)
+
+
+def ub_ub_copy_both_consumed(BS, K, threads):
+    """UB→UB copy where both source and destination have separate consumers:
+    the Union's promote must propagate to both sides' consumers."""
+
+    @T.prim_func
+    def main(G: T.Tensor((K,), "float32"), O1: T.Tensor((BS, K), "float32"), O2: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            src = T.alloc_shared((K,), "float32")
+            mid = T.alloc_shared((K,), "float32")
+            dst1 = T.alloc_shared((BS, K), "float32")
+            dst2 = T.alloc_shared((BS, K), "float32")
+            T.copy(G, src)
+            T.copy(src, mid)
+            T.tile.broadcast(dst1, src, axis=0)
+            T.tile.broadcast(dst2, mid, axis=0)
+            T.copy(dst1, O1)
+            T.copy(dst2, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_ub_ub_copy_both_consumed(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(ub_ub_copy_both_consumed(BS, K, threads), out_idx=[1, 2], pass_configs=pass_configs, target="ascendc")
+    g = torch.arange(K, dtype=torch.float32).npu()
+    o1, o2 = func(g)
+    torch.npu.synchronize()
+    ref = torch.arange(K, dtype=torch.float32).unsqueeze(0).expand(BS, K)
+    torch.testing.assert_close(o1.cpu(), ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(o2.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
