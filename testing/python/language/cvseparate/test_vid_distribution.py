@@ -676,3 +676,483 @@ def test_vid_partial_exp_rejected(threads):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+# ============================================================
+# 14) P0-1: UB->UB copy propagates partial (Reduce -> Copy -> GM)
+# ============================================================
+
+
+def partial_copy_to_gm(BS, K, threads):
+    """dim0(p) -> UB->UB copy -> GM: the copy destination must inherit
+    partial so its GM write triggers the cross-vid merge. Without the
+    inheritance the merge never fires and the output is a half-sum."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            tmp_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, tmp_ub)
+            T.copy(tmp_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_copy_to_gm(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_copy_to_gm(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+def partial_tile_then_copy(BS, K, threads):
+    """dim0(p) -> tile add -> UB->UB copy -> GM: multi-level propagation
+    (Reduce -> TileOp -> Copy -> GM)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            scaled = T.alloc_shared((K,), "float32")
+            tmp_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.add(scaled, r_ub, r_ub)
+            T.copy(scaled, tmp_ub)
+            T.copy(tmp_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_tile_then_copy(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_tile_then_copy(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0) * 2, rtol=1e-2, atol=1e-2)
+
+
+def partial_copy_then_tile(BS, K, threads):
+    """dim0(p) -> UB->UB copy -> tile add -> GM: the consumer scheduled
+    after the copy must re-derive partial from the copied buffer
+    (Reduce -> Copy -> TileOp -> GM)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            tmp_ub = T.alloc_shared((K,), "float32")
+            s_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, tmp_ub)
+            T.tile.add(s_ub, tmp_ub, tmp_ub)
+            T.copy(s_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_copy_then_tile(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_copy_then_tile(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0) * 2, rtol=1e-2, atol=1e-2)
+
+
+def partial_same_shape_broadcast(BS, K, threads):
+    """dim0(p) -> same-shape broadcast [K] -> [K] -> GM: the same-shape
+    branch is copy semantics and must propagate partial."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            s_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.broadcast(s_ub, r_ub, axis=0)
+            T.copy(s_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_same_shape_broadcast(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_same_shape_broadcast(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 15) P0-2: mul/div operand distribution matrix
+# ============================================================
+
+
+def partial_mul_split(BS, K, threads):
+    """dim0(p) * split c (never broadcast-coupled): each vid holds a
+    different half of c, so (p0*c0) + (p1*c1) != (p0+p1)*c — rejected
+    at threads=2; numerically correct at threads=1 (no merge)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), C: T.Tensor((K,), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            c_ub = T.alloc_shared((K,), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            m_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.copy(C, c_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.mul(m_ub, r_ub, c_ub)
+            T.copy(m_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_mul_split(threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="split"):
+            tilelang.compile(partial_mul_split(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_mul_split(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    c = torch.randn(K).npu()
+    out = func(a, c)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0) * c.cpu(), rtol=1e-2, atol=1e-2)
+
+
+def partial_mul_two_partials(BS, K, threads):
+    """dim0(p) * dim0(p): (p0*p0) + (p1*p1) != (p0+p1)^2 — rejected at
+    threads=2; correct at threads=1."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            m_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.mul(m_ub, r_ub, r_ub)
+            T.copy(m_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_mul_two_partials(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="does not distribute"):
+            tilelang.compile(partial_mul_two_partials(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_mul_two_partials(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    ref = a.cpu().sum(0)
+    torch.testing.assert_close(out.cpu(), ref * ref, rtol=1e-2, atol=1e-2)
+
+
+def partial_div_replicated(BS, K, threads):
+    """dim0(p) / C (replicated via the broadcast coupling):
+    (p0/C) + (p1/C) = (p0+p1)/C."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), C: T.Tensor((K,), "float32"), O: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            c_ub = T.alloc_shared((K,), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            q_ub = T.alloc_shared((K,), "float32")
+            dst_ub = T.alloc_shared((BS, K), "float32")
+            T.copy(A, a_ub)
+            T.copy(C, c_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.div(q_ub, r_ub, c_ub)
+            T.tile.broadcast(dst_ub, q_ub, axis=0)
+            T.copy(dst_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_div_replicated(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_div_replicated(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    c = (torch.rand(K) + 0.5).npu()
+    out = func(a, c)
+    torch.npu.synchronize()
+    ref = (a.cpu().sum(0) / c.cpu()).unsqueeze(0).expand(BS, K)
+    torch.testing.assert_close(out.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+def partial_div_by_partial(BS, K, threads):
+    """C / dim0(p): (C/p0) + (C/p1) != C/(p0+p1) — the denominator is
+    partial; rejected at threads=2, correct at threads=1."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), C: T.Tensor((K,), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            c_ub = T.alloc_shared((K,), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            q_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.copy(C, c_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.div(q_ub, c_ub, r_ub)
+            T.copy(q_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_div_by_partial(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="divides by a partial"):
+            tilelang.compile(partial_div_by_partial(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_div_by_partial(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    c = (torch.rand(K) + 0.5).npu()
+    out = func(a, c)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), c.cpu() / a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 16) P0-3: AXPY accumulator semantics (dst = a*src + dst)
+# ============================================================
+
+
+def partial_axpy_accumulate(BS, K, threads):
+    """axpy(dst=partial, src=partial): per-vid D_v' = a*p_v + D_v;
+    the merge sums both decompositions: a*P + D."""
+
+    @T.prim_func
+    def main(A1: T.Tensor((BS, K), "float32"), A2: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a1_ub = T.alloc_shared((BS, K), "float32")
+            a2_ub = T.alloc_shared((BS, K), "float32")
+            r1_ub = T.alloc_shared((K,), "float32")
+            r2_ub = T.alloc_shared((K,), "float32")
+            T.copy(A1, a1_ub)
+            T.copy(A2, a2_ub)
+            T.reduce_sum(a1_ub, r1_ub, dim=0, clear=True)
+            T.reduce_sum(a2_ub, r2_ub, dim=0, clear=True)
+            T.tile.axpy(r2_ub, r1_ub, 2.0)
+            T.copy(r2_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_axpy_accumulate(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_axpy_accumulate(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a1 = torch.randn(BS, K).npu()
+    a2 = torch.randn(BS, K).npu()
+    out = func(a1, a2)
+    torch.npu.synchronize()
+    ref = 2 * a1.cpu().sum(0) + a2.cpu().sum(0)
+    torch.testing.assert_close(out.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+def partial_axpy_replicated_dst(BS, K, threads):
+    """axpy(dst=replicated C, src=partial p):
+    (C+a*p0) + (C+a*p1) = 2C + a*T != C + a*T — rejected at threads=2."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), C: T.Tensor((K,), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            c_ub = T.alloc_shared((K,), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.copy(C, c_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.axpy(c_ub, r_ub, 2.0)
+            T.copy(c_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_axpy_replicated_dst(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="double-counted"):
+            tilelang.compile(partial_axpy_replicated_dst(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_axpy_replicated_dst(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    c = torch.randn(K).npu()
+    out = func(a, c)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), 2 * a.cpu().sum(0) + c.cpu(), rtol=1e-2, atol=1e-2)
+
+
+def partial_axpy_replicated_src(BS, K, threads):
+    """axpy(dst=partial p, src=replicated C):
+    (p0+a*C) + (p1+a*C) = T + 2a*C != T + a*C — rejected at threads=2."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), C: T.Tensor((K,), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            c_ub = T.alloc_shared((K,), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.copy(C, c_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.axpy(r_ub, c_ub, 2.0)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_axpy_replicated_src(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="double-counted"):
+            tilelang.compile(partial_axpy_replicated_src(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_axpy_replicated_src(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    c = torch.randn(K).npu()
+    out = func(a, c)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0) + 2 * c.cpu(), rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 17) P1-4: cast exactness (dtype pair + rounding mode)
+# ============================================================
+
+
+def partial_cast_exact(BS, K, threads):
+    """cast(fp16 partial -> fp32, CAST_NONE): IEEE widening is exact, so
+    cast(p0) + cast(p1) == cast(p0 + p1). Integer-valued data keeps the
+    fp16 partial sums and the fp32 merge bit-exact."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float16"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float16")
+            r_ub = T.alloc_shared((K,), "float16")
+            o_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.cast(o_ub, r_ub, "CAST_NONE", K)
+            T.copy(o_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_cast_exact(threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_cast_exact(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randint(0, 4, (BS, K), dtype=torch.int16).to(torch.float16).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().float().sum(0), rtol=0, atol=0)
+
+
+def partial_cast_narrowing(BS, K, threads):
+    """cast(fp32 partial -> fp16, CAST_NONE): narrowing rounds, so
+    cast(p0) + cast(p1) != cast(p0 + p1) — rejected at threads=2."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float16")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            o_ub = T.alloc_shared((K,), "float16")
+            T.copy(A, a_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.cast(o_ub, r_ub, "CAST_NONE", K)
+            T.copy(o_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_cast_narrowing(threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="lossy"):
+            tilelang.compile(partial_cast_narrowing(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_cast_narrowing(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randint(0, 4, (BS, K), dtype=torch.int32).to(torch.float32).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0).to(torch.float16), rtol=0, atol=0)
+
+
+# ============================================================
+# 18) P2: independent partial classes added (per-vid grouping)
+# ============================================================
+
+
+def partial_two_reduces_add(BS, K, threads):
+    """Two INDEPENDENT dim0 partials (different reduce outputs) added:
+    (p0+q0) + (p1+q1) = (p0+p1) + (q0+q1) = P + Q. Both operands are
+    genuine per-vid decompositions, so the grouping is safe regardless
+    of which reduce produced them."""
+
+    @T.prim_func
+    def main(A1: T.Tensor((BS, K), "float32"), A2: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a1_ub = T.alloc_shared((BS, K), "float32")
+            a2_ub = T.alloc_shared((BS, K), "float32")
+            r1_ub = T.alloc_shared((K,), "float32")
+            r2_ub = T.alloc_shared((K,), "float32")
+            s_ub = T.alloc_shared((K,), "float32")
+            T.copy(A1, a1_ub)
+            T.copy(A2, a2_ub)
+            T.reduce_sum(a1_ub, r1_ub, dim=0, clear=True)
+            T.reduce_sum(a2_ub, r2_ub, dim=0, clear=True)
+            T.tile.add(s_ub, r1_ub, r2_ub)
+            T.copy(s_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_two_reduces_add(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_two_reduces_add(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a1 = torch.randn(BS, K).npu()
+    a2 = torch.randn(BS, K).npu()
+    out = func(a1, a2)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a1.cpu().sum(0) + a2.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
