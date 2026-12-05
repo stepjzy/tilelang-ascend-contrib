@@ -82,9 +82,15 @@
  *                merge pairing) — rejected at threads>1.
  *
  *  Constant conditions are folded and zero-extent loops dropped at
- *  collection, so dead sites never mark. Straight-line code (producers
- *  precede every consumer) never triggers a rejection, and all scans
- *  are independent of the then/else visit order.
+ *  collection, so dead sites never mark. Uniformity of conditions is
+ *  decided per variable origin: let bindings recurse into their bound
+ *  expression (a let of split data is not a launch scalar), loop
+ *  variables require a uniform min AND extent (equal trip counts with
+ *  different starts still diverge), threadIdx.x is the vid itself,
+ *  other launch axes and true scalar params are uniform, and unknown
+ *  origins stay conservative. Straight-line code (producers precede
+ *  every consumer) never triggers a rejection, and all scans are
+ *  independent of the then/else visit order.
  *
  *  All partial-safety rejections are gated on threads > 1: with a
  *  single vid there is no cross-vid merge, so every pattern is
@@ -297,11 +303,17 @@ class StatementCollector : public StmtExprVisitor {
 public:
   std::vector<OpRecord> ops;
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> ub_buffers;
-  // IfThenElse node -> its (non-constant) condition expression, and
-  // loop var -> extent: used by the solver for cross-VID condition
-  // uniformity and loop-execution proofs.
+  // Control-flow facts used by the solver for cross-VID condition
+  // uniformity and loop-execution proofs:
+  //   - IfThenElse node -> its (non-constant) condition;
+  //   - loop var -> extent and min;
+  //   - let var -> binding expression;
+  //   - launch-thread var -> thread tag (threadIdx.x is the vid).
   std::map<const void *, PrimExpr> if_conditions;
   std::map<const void *, PrimExpr> loop_extents;
+  std::map<const void *, PrimExpr> loop_mins;
+  std::map<const void *, PrimExpr> let_bindings;
+  std::map<const void *, std::string> thread_tag_vars;
 
   explicit StatementCollector(std::function<bool(const Buffer &)> is_ub)
       : is_ub_(std::move(is_ub)) {}
@@ -327,8 +339,32 @@ private:
     }
     loop_stack_.push_back(op->loop_var.get());
     loop_extents[op->loop_var.get()] = op->extent;
+    // The loop variable's VALUES are (min, min+extent): the min is
+    // needed to prove that both vids iterate identical values (the
+    // same trip count with different starts does not).
+    loop_mins[op->loop_var.get()] = op->min;
     StmtExprVisitor::VisitStmt_(op);
     loop_stack_.pop_back();
+  }
+
+  void VisitStmt_(const LetStmtNode *op) final {
+    // TIR let-bound local variable: the uniformity of a condition
+    // reading it is decided by the binding expression (a let bound to
+    // split data is NOT a launch-level scalar).
+    let_bindings[op->var.get()] = op->value;
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const AttrStmtNode *op) final {
+    // Launch-thread axes: threadIdx.x IS the vid (per-vid different);
+    // every other axis (blockIdx.x, threadIdx.y/z) is shared by the
+    // vids of one launch.
+    if (op->attr_key == tvm::tir::attr::thread_extent) {
+      if (const IterVarNode *iv = op->node.as<IterVarNode>()) {
+        thread_tag_vars[iv->var.get()] = iv->thread_tag;
+      }
+    }
+    StmtExprVisitor::VisitStmt_(op);
   }
 
   void VisitStmt_(const IfThenElseNode *op) final {
@@ -397,10 +433,17 @@ public:
       const std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> &buffers,
       const std::vector<OpRecord> &ops, arith::Analyzer *analyzer,
       int threads_cnt, std::map<const void *, PrimExpr> if_conditions,
-      std::map<const void *, PrimExpr> loop_extents)
+      std::map<const void *, PrimExpr> loop_extents,
+      std::map<const void *, PrimExpr> loop_mins,
+      std::map<const void *, PrimExpr> let_bindings,
+      std::map<const void *, std::string> thread_tag_vars,
+      std::unordered_set<const void *> param_vars)
       : buffers_(buffers), ops_(ops), analyzer_(analyzer),
         threads_cnt_(threads_cnt), if_conditions_(std::move(if_conditions)),
-        loop_extents_(std::move(loop_extents)) {
+        loop_extents_(std::move(loop_extents)), loop_mins_(std::move(loop_mins)),
+        let_bindings_(std::move(let_bindings)),
+        thread_tag_vars_(std::move(thread_tag_vars)),
+        param_vars_(std::move(param_vars)) {
     for (const Buffer &b : buffers) {
       int id = static_cast<int>(classes_.size());
       class_of_[b->name] = id;
@@ -1012,11 +1055,15 @@ private:
   // ---- Cross-VID branch-condition uniformity ----
 
   // A condition (or loop extent) is uniform when every value it reads
-  // is identical on all vids: constants, free kernel scalar params
+  // is identical on all vids: constants, true PrimFunc scalar params
   // (one launch passes the same scalars to every vid), loads of GM
   // tensors (same address), loads of full-local / replicated UB
-  // buffers, and loop variables of loops whose extent is itself
-  // uniform. Split or partial UB data is NOT uniform.
+  // buffers, let-bound variables whose binding is uniform, launch
+  // axes other than threadIdx.x (shared by the vids), and loop
+  // variables whose min AND extent are both uniform. Split or partial
+  // UB data, let bindings of split data, non-uniform loop mins,
+  // threadIdx.x (the vid itself) and vars of unknown origin are NOT
+  // uniform.
   bool IsUniformExpr(const PrimExpr &expr) {
     bool uniform = true;
     PostOrderVisit(expr, [this, &uniform](const ObjectRef &obj) {
@@ -1038,11 +1085,30 @@ private:
           uniform = (id >= 0 && class_width_full_[id]);
         }
       } else if (const VarNode *var = obj.as<VarNode>()) {
-        auto it = loop_extents_.find(var);
-        if (it != loop_extents_.end()) {
-          uniform = IsUniformExpr(it->second);
+        const void *key = var;
+        auto let_it = let_bindings_.find(key);
+        if (let_it != let_bindings_.end()) {
+          // Let-bound local: the binding expression decides. A let
+          // bound to split data is NOT a launch-level scalar.
+          uniform = IsUniformExpr(let_it->second);
+        } else if (loop_mins_.count(key) > 0) {
+          // Loop variable: the vids iterate identical values only when
+          // BOTH the min and the extent are uniform — the same trip
+          // count with different starts still yields different values.
+          uniform = IsUniformExpr(loop_mins_[key]) &&
+                    IsUniformExpr(loop_extents_[key]);
+        } else if (thread_tag_vars_.count(key) > 0) {
+          // threadIdx.x IS the vid (per-vid different); every other
+          // launch axis is shared by the vids of one launch.
+          uniform = thread_tag_vars_[key] != "threadIdx.x";
+        } else if (param_vars_.count(key) > 0) {
+          // True PrimFunc scalar parameter: one launch passes the same
+          // value to every vid.
+          uniform = true;
+        } else {
+          // Unknown origin: conservative non-uniform.
+          uniform = false;
         }
-        // Free vars are kernel scalar params: identical on every vid.
       }
     });
     return uniform;
@@ -1243,10 +1309,32 @@ private:
                "extent cannot be proven positive), nor provably excluded "
                "(opposite arms of a uniform conditional), nor covered on "
                "all paths (both arms marked with uniform conditions). A "
-               "branch condition reading split data may also make the "
+               "branch condition reading split data, a let bound to "
+               "split data, or a non-uniform loop min may also make the "
                "vids take different arms, breaking the store+add merge "
                "pairing. Drain the partial to GM at the join, hoist the "
                "producer, or use threads=1.";
+      }
+    }
+    // Merge sites: the plan-level merge fires at EVERY GM write of a
+    // partial-marked buffer, so each write site's value must be
+    // per-vid partial there. A clean or ambiguous value at a write
+    // site (e.g. the opposite arm of the marking's conditional) would
+    // be added once per vid.
+    for (const auto &site : merge_write_sites_) {
+      for (size_t op_idx : site.second) {
+        if (PartialStateAt(site.first, op_idx) != ReadPartialState::kPartial) {
+          LOG(FATAL)
+              << "[vid_distribution] the partial-reduction buffer '"
+              << site.first
+              << "' is written to GM at a statement where its value is "
+                 "not per-vid partial (the marking is excluded or "
+                 "ambiguous at this site, e.g. the opposite arm of the "
+                 "marking's conditional): the plan-level cross-vid merge "
+                 "(store + atomic_add) would add the fresh value once "
+                 "per vid. Write the partial to GM in the arm that "
+                 "produces it, or drain to GM at the join.";
+        }
       }
     }
   }
@@ -1614,6 +1702,13 @@ private:
       // copy is the merge site, and a maybe-visible marking here means
       // the merge decision itself is path-dependent.
       RecordRead(src_load->buffer->name);
+      if (partial_buffers_.count(src_load->buffer->name) > 0) {
+        // A partial-marked buffer's GM write is where the plan-level
+        // merge (vid0 store + vid1 atomic_add) fires. The value at the
+        // write site must be per-vid partial on every path, or the
+        // merge would add a fresh non-partial value once per vid.
+        merge_write_sites_[src_load->buffer->name].push_back(phase2_op_idx_);
+      }
     }
     if (!dst_is_ub) {
       return; // GM destination: the merge is keyed on the UB source.
@@ -1791,11 +1886,20 @@ private:
   size_t phase2_op_idx_ = 0;
   std::map<std::string, std::vector<size_t>> reads_;
   std::map<std::string, std::vector<size_t>> partial_mark_ops_;
+  // GM write sites (UB -> GM copy sources) of partial-marked buffers:
+  // the plan-level merge fires there and requires partial values.
+  std::map<std::string, std::vector<size_t>> merge_write_sites_;
 
-  // Control-flow facts from the collector: IfThenElse conditions and
-  // loop extents, keyed by node identity.
+  // Control-flow facts from the collector, keyed by node/var identity:
+  // IfThenElse conditions, loop extents and mins, let bindings, launch
+  // thread tags, and the PrimFunc parameter vars (launch-level
+  // scalars).
   std::map<const void *, PrimExpr> if_conditions_;
   std::map<const void *, PrimExpr> loop_extents_;
+  std::map<const void *, PrimExpr> loop_mins_;
+  std::map<const void *, PrimExpr> let_bindings_;
+  std::map<const void *, std::string> thread_tag_vars_;
+  std::unordered_set<const void *> param_vars_;
 };
 
 } // namespace
@@ -1833,9 +1937,15 @@ PrimFunc RunVidDistributionAnalysis(PrimFunc f) {
   StatementCollector collector(is_ub);
   collector(f->body);
 
+  std::unordered_set<const void *> param_vars;
+  for (const Var &v : f->params) {
+    param_vars.insert(v.get());
+  }
   DistributionSolver solver(collector.ub_buffers, collector.ops, &analyzer,
                             ParseThreadsCount(f), collector.if_conditions,
-                            collector.loop_extents);
+                            collector.loop_extents, collector.loop_mins,
+                            collector.let_bindings, collector.thread_tag_vars,
+                            std::move(param_vars));
   VidDistributionPlan plan = solver.Solve();
 
   PrimFuncNode *fptr = f.CopyOnWrite();

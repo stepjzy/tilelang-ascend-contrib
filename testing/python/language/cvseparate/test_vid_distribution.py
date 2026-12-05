@@ -2302,3 +2302,251 @@ def test_vid_partial_loop_static_zero_plan(threads):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+# ============================================================
+# 31) let-bound conditions: the binding expression decides
+# ============================================================
+
+
+def partial_let_nonuniform(BS, K, threads):
+    """sel is a TIR let bound to a SPLIT [8,] load: vid0 reads SEL[0]
+    and vid1 reads SEL[4], so the let var is NOT a launch-level scalar.
+    The in-arm merge (vid0 store + vid1 atomic_add) would fire on one
+    vid only — rejected at threads=2; correct at threads=1 (one vid,
+    sel = SEL[0])."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), SEL: T.Tensor((8,), "int32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((8,), "int32")
+            T.copy(A, a_ub)
+            T.copy(SEL, sel_ub)
+            sel = sel_ub[0]
+            if sel == 0:
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+            else:
+                T.tile.fill(r_ub, 7.0)
+                T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_let_nonuniform(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+            tilelang.compile(partial_let_nonuniform(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_let_nonuniform(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    sel0 = torch.zeros(8, dtype=torch.int32).npu()
+    out = func(a, sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+def partial_let_uniform(BS, K, threads):
+    """sel is a let bound to a full-local [1,8] load: the binding is
+    uniform, so the let var is uniform and the in-arm merge is sound on
+    both paths."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), SEL: T.Tensor((1, 8), "int32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            z_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
+            T.copy(A, a_ub)
+            T.copy(SEL, sel_ub)
+            sel = sel_ub[0, 0]
+            if sel == 0:
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+            else:
+                # The else arm writes a DIFFERENT buffer: r is
+                # partial-marked by the then arm (the plan-level merge
+                # fires at every GM write of r), so a GM write of r on
+                # the clean path would be wrongly merged — writing r
+                # here is rejected by the merge-site rule.
+                T.tile.fill(z_ub, 7.0)
+                T.copy(z_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_let_uniform(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_let_uniform(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    sel0 = torch.zeros(1, 8, dtype=torch.int32).npu()
+    sel1 = torch.ones(1, 8, dtype=torch.int32).npu()
+    out = func(a, sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+    out = func(a, sel1)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), torch.full((K,), 7.0), rtol=0, atol=0)
+
+
+def partial_let_uniform_write_marked(BS, K, threads):
+    """Negative control for the merge-site rule: the else arm writes the
+    partial-marked r itself to GM — the plan-level merge fires there
+    too and would add the fresh fill value once per vid. Rejected at
+    threads=2; correct at threads=1 (no merge)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), SEL: T.Tensor((1, 8), "int32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
+            T.copy(A, a_ub)
+            T.copy(SEL, sel_ub)
+            sel = sel_ub[0, 0]
+            if sel == 0:
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+            else:
+                T.tile.fill(r_ub, 7.0)
+                T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_let_uniform_write_marked(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="not per-vid partial"):
+            tilelang.compile(partial_let_uniform_write_marked(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_let_uniform_write_marked(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    sel0 = torch.zeros(1, 8, dtype=torch.int32).npu()
+    sel1 = torch.ones(1, 8, dtype=torch.int32).npu()
+    out = func(a, sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+    out = func(a, sel1)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), torch.full((K,), 7.0), rtol=0, atol=0)
+
+
+# ============================================================
+# 32) loop min: equal trip counts with different starts diverge
+# ============================================================
+
+
+def partial_loop_min_nonuniform(BS, K, threads):
+    """for i in range(n_ub[0], n_ub[0] + 2) folds to For(min=load,
+    extent=2): the extent is a constant (round 5 deemed the loop
+    variable uniform), but the min reads SPLIT data — vid0 iterates
+    {0,1} (i==0 fires) while vid1 iterates {1,2} (never). The in-arm
+    merge fires on one vid only — rejected at threads=2; correct at
+    threads=1 (N[0]=0, i==0 fires)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), N: T.Tensor((8,), "int32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            n_ub = T.alloc_shared((8,), "int32")
+            T.copy(A, a_ub)
+            T.copy(N, n_ub)
+            for i in range(n_ub[0], n_ub[0] + 2):
+                if i == 0:
+                    T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                    T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_loop_min_nonuniform(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+            tilelang.compile(partial_loop_min_nonuniform(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_loop_min_nonuniform(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    n0 = torch.zeros(8, dtype=torch.int32).npu()
+    out = func(a, n0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+def partial_loop_min_uniform(BS, K, threads):
+    """for i in range(2, 4): constant min 2 and constant extent — the
+    loop variable is uniform, i==2 fires once per vid and the in-arm
+    merge is complete."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            for i in range(2, 4):
+                if i == 2:
+                    T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                    T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_loop_min_uniform(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_loop_min_uniform(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("threads", [2])
+def test_vid_partial_let_and_loop_min_tir_shapes(threads):
+    """TIR evidence that the two kernels really cover the target paths:
+    the let kernel binds a TIR let var to a split-UB load used in the
+    condition, and the loop kernel produces For(min=BufferLoad,
+    extent=IntImm)."""
+    BS, K = 64, 32
+
+    def collect(func):
+        lets, fors = [], []
+
+        def visit(node):
+            if isinstance(node, tvm.tir.LetStmt):
+                lets.append(node)
+            elif isinstance(node, tvm.tir.For):
+                fors.append(node)
+
+        tvm.tir.stmt_functor.post_order_visit(func.body, visit)
+        return lets, fors
+
+    m = tvm.IRModule.from_expr(partial_let_nonuniform(BS, K, threads))
+    lets, _ = collect(m["main"])
+    let_hits = [l for l in lets if l.var.name == "sel" and isinstance(l.value, tvm.tir.BufferLoad) and l.value.buffer.name == "sel_ub"]
+    assert let_hits, f"no let binding sel to a sel_ub load in TIR: {[str(l.var) for l in lets]}"
+
+    m = tvm.IRModule.from_expr(partial_loop_min_nonuniform(BS, K, threads))
+    _, fors = collect(m["main"])
+    for_hits = [
+        f
+        for f in fors
+        if isinstance(f.min, tvm.tir.BufferLoad)
+        and f.min.buffer.name == "n_ub"
+        and isinstance(f.extent, tvm.tir.IntImm)
+        and f.extent.value == 2
+    ]
+    assert for_hits, f"no For(min=load, extent=2) in TIR: {[(str(f.min), str(f.extent)) for f in fors]}"
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
