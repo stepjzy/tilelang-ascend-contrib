@@ -1517,20 +1517,20 @@ def partial_branch_exclusive_consumer(BS, K, threads):
     def main(
         A: T.Tensor((BS, K), "float32"),
         W: T.Tensor((K,), "float32"),
-        SEL: T.Tensor((8,), "int32"),
+        SEL: T.Tensor((1, 8), "int32"),
         O: T.Tensor((K,), "float32"),
     ):
         with T.Kernel(1, threads=threads, is_npu=True):
             a_ub = T.alloc_shared((BS, K), "float32")
             r_ub = T.alloc_shared((K,), "float32")
             w_ub = T.alloc_shared((K,), "float32")
-            sel_ub = T.alloc_shared((8,), "int32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
             z_ub = T.alloc_shared((K,), "float32")
             T.copy(A, a_ub)
             T.copy(W, w_ub)
             T.copy(SEL, sel_ub)
             T.tile.fill(r_ub, 2.0)
-            if sel_ub[0] == 0:
+            if sel_ub[0, 0] == 0:
                 T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
                 T.copy(r_ub, O)
             else:
@@ -1546,8 +1546,8 @@ def test_vid_partial_branch_exclusive_consumer(setup_random_seed, threads):
     func = tilelang.compile(partial_branch_exclusive_consumer(BS, K, threads), out_idx=[3], pass_configs=pass_configs, target="ascendc")
     a = torch.randn(BS, K).npu()
     w = torch.randn(K).npu()
-    sel0 = torch.zeros(8, dtype=torch.int32).npu()
-    sel1 = torch.ones(8, dtype=torch.int32).npu()
+    sel0 = torch.zeros(1, 8, dtype=torch.int32).npu()
+    sel1 = torch.ones(1, 8, dtype=torch.int32).npu()
     out = func(a, w, sel0)
     torch.npu.synchronize()
     torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
@@ -1566,20 +1566,20 @@ def partial_branch_swapped(BS, K, threads):
     def main(
         A: T.Tensor((BS, K), "float32"),
         W: T.Tensor((K,), "float32"),
-        SEL: T.Tensor((8,), "int32"),
+        SEL: T.Tensor((1, 8), "int32"),
         O: T.Tensor((K,), "float32"),
     ):
         with T.Kernel(1, threads=threads, is_npu=True):
             a_ub = T.alloc_shared((BS, K), "float32")
             r_ub = T.alloc_shared((K,), "float32")
             w_ub = T.alloc_shared((K,), "float32")
-            sel_ub = T.alloc_shared((8,), "int32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
             z_ub = T.alloc_shared((K,), "float32")
             T.copy(A, a_ub)
             T.copy(W, w_ub)
             T.copy(SEL, sel_ub)
             T.tile.fill(r_ub, 2.0)
-            if sel_ub[0] == 0:
+            if sel_ub[0, 0] == 0:
                 T.tile.mul(z_ub, r_ub, w_ub)
                 T.copy(z_ub, O)
             else:
@@ -1595,8 +1595,8 @@ def test_vid_partial_branch_swapped(setup_random_seed, threads):
     func = tilelang.compile(partial_branch_swapped(BS, K, threads), out_idx=[3], pass_configs=pass_configs, target="ascendc")
     a = torch.randn(BS, K).npu()
     w = torch.randn(K).npu()
-    sel0 = torch.zeros(8, dtype=torch.int32).npu()
-    sel1 = torch.ones(8, dtype=torch.int32).npu()
+    sel0 = torch.zeros(1, 8, dtype=torch.int32).npu()
+    sel1 = torch.ones(1, 8, dtype=torch.int32).npu()
     out = func(a, w, sel0)
     torch.npu.synchronize()
     torch.testing.assert_close(out.cpu(), 2.0 * w.cpu(), rtol=1e-2, atol=1e-2)
@@ -1670,19 +1670,19 @@ def partial_nested_same_arm(BS, K, threads):
     inside the arm only."""
 
     @T.prim_func
-    def main(A: T.Tensor((BS, K), "float32"), SEL: T.Tensor((8,), "int32"), O: T.Tensor((K,), "float32")):
+    def main(A: T.Tensor((BS, K), "float32"), SEL: T.Tensor((1, 8), "int32"), O: T.Tensor((K,), "float32")):
         with T.Kernel(1, threads=threads, is_npu=True):
             a_ub = T.alloc_shared((BS, K), "float32")
             r_ub = T.alloc_shared((K,), "float32")
             s_ub = T.alloc_shared((K,), "float32")
-            sel_ub = T.alloc_shared((8,), "int32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
             T.copy(A, a_ub)
             T.copy(SEL, sel_ub)
             for _ in range(1):
-                if sel_ub[0] == 0:
+                if sel_ub[0, 0] == 0:
                     for _ in range(1):
                         T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
-                    if sel_ub[0] == 0:
+                    if sel_ub[0, 0] == 0:
                         T.tile.add(s_ub, r_ub, r_ub)
                         T.copy(s_ub, O)
 
@@ -1694,7 +1694,7 @@ def test_vid_partial_nested_same_arm(setup_random_seed, threads):
     BS, K = 64, 32
     func = tilelang.compile(partial_nested_same_arm(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
     a = torch.randn(BS, K).npu()
-    sel0 = torch.zeros(8, dtype=torch.int32).npu()
+    sel0 = torch.zeros(1, 8, dtype=torch.int32).npu()
     out = func(a, sel0)
     torch.npu.synchronize()
     torch.testing.assert_close(out.cpu(), a.cpu().sum(0) * 2, rtol=1e-2, atol=1e-2)
@@ -1736,6 +1736,568 @@ def test_vid_partial_nested_opposite_arms(setup_random_seed, threads):
     out = func(a)
     torch.npu.synchronize()
     torch.testing.assert_close(out.cpu(), a.cpu().sum(0) * 2, rtol=1e-2, atol=1e-2)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
+# ============================================================
+# 27) P0-1: multiple marking sites for one buffer
+# ============================================================
+
+
+def partial_two_arms_two_consumers(BS, K, threads):
+    """Both arms independently reduce into r and consume it IN the same
+    arm. Each arm's consumer must see its OWN arm's marking (the second
+    marking site must be recorded — previously the else marking was
+    dropped and its consumer was falsely checked as clean)."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((BS, K), "float32"),
+        B: T.Tensor((BS, K), "float32"),
+        SEL: T.Tensor((1, 8), "int32"),
+        O: T.Tensor((K,), "float32"),
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            b_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
+            T.copy(A, a_ub)
+            T.copy(B, b_ub)
+            T.copy(SEL, sel_ub)
+            if sel_ub[0, 0] == 0:
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+            else:
+                T.reduce_sum(b_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_two_arms_two_consumers(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_two_arms_two_consumers(BS, K, threads), out_idx=[3], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    b = torch.randn(BS, K).npu()
+    sel0 = torch.zeros(1, 8, dtype=torch.int32).npu()
+    sel1 = torch.ones(1, 8, dtype=torch.int32).npu()
+    out = func(a, b, sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+    out = func(a, b, sel1)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), b.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+def partial_two_arms_swapped(BS, K, threads):
+    """The two producers swapped between the arms: the analysis must be
+    independent of which arm is visited first."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((BS, K), "float32"),
+        B: T.Tensor((BS, K), "float32"),
+        SEL: T.Tensor((1, 8), "int32"),
+        O: T.Tensor((K,), "float32"),
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            b_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
+            T.copy(A, a_ub)
+            T.copy(B, b_ub)
+            T.copy(SEL, sel_ub)
+            if sel_ub[0, 0] == 0:
+                T.reduce_sum(b_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+            else:
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_two_arms_swapped(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_two_arms_swapped(BS, K, threads), out_idx=[3], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    b = torch.randn(BS, K).npu()
+    sel0 = torch.zeros(1, 8, dtype=torch.int32).npu()
+    sel1 = torch.ones(1, 8, dtype=torch.int32).npu()
+    out = func(a, b, sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), b.cpu().sum(0), rtol=1e-2, atol=1e-2)
+    out = func(a, b, sel1)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+def partial_two_arms_split_operand(BS, K, threads):
+    """Both arms mark r; the else consumer multiplies the partial by a
+    SPLIT w — the else marking must make the consumer partial (rejected
+    at threads=2). Previously the else marking site was lost and the
+    mul was falsely checked as clean (partial x split, wrong numbers)."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((BS, K), "float32"),
+        B: T.Tensor((BS, K), "float32"),
+        W: T.Tensor((K,), "float32"),
+        SEL: T.Tensor((1, 8), "int32"),
+        O: T.Tensor((K,), "float32"),
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            b_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            w_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
+            z_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.copy(B, b_ub)
+            T.copy(W, w_ub)
+            T.copy(SEL, sel_ub)
+            if sel_ub[0, 0] == 0:
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+            else:
+                T.reduce_sum(b_ub, r_ub, dim=0, clear=True)
+                T.tile.mul(z_ub, r_ub, w_ub)
+                T.copy(z_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_two_arms_split_operand(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="split"):
+            tilelang.compile(partial_two_arms_split_operand(BS, K, threads), out_idx=[4], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_two_arms_split_operand(BS, K, threads), out_idx=[4], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    b = torch.randn(BS, K).npu()
+    w = torch.randn(K).npu()
+    sel1 = torch.ones(1, 8, dtype=torch.int32).npu()
+    out = func(a, b, w, sel1)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), b.cpu().sum(0) * w.cpu(), rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 28) P0-1 join consumption: coverage of both arms
+# ============================================================
+
+
+def partial_both_arms_join_consume(BS, K, threads):
+    """Both arms mark r and the consumer sits AFTER the join: every
+    execution path produced a partial (both arms marked, uniform
+    conditions), so the join read is definite-partial and the merge
+    fires on both vids."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((BS, K), "float32"),
+        B: T.Tensor((BS, K), "float32"),
+        SEL: T.Tensor((1, 8), "int32"),
+        O: T.Tensor((K,), "float32"),
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            b_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
+            T.copy(A, a_ub)
+            T.copy(B, b_ub)
+            T.copy(SEL, sel_ub)
+            if sel_ub[0, 0] == 0:
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            else:
+                T.reduce_sum(b_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_both_arms_join_consume(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_both_arms_join_consume(BS, K, threads), out_idx=[3], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    b = torch.randn(BS, K).npu()
+    sel0 = torch.zeros(1, 8, dtype=torch.int32).npu()
+    sel1 = torch.ones(1, 8, dtype=torch.int32).npu()
+    out = func(a, b, sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+    out = func(a, b, sel1)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), b.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+def partial_one_arm_join_consume(BS, K, threads):
+    """Only the then arm marks r (the else arm leaves the filled
+    constant): the join state is path-dependent — the merge would sum a
+    partial on one path and the constant on the other. Rejected at
+    threads=2; both paths are numerically correct at threads=1."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((BS, K), "float32"),
+        SEL: T.Tensor((1, 8), "int32"),
+        O: T.Tensor((K,), "float32"),
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
+            T.copy(A, a_ub)
+            T.copy(SEL, sel_ub)
+            T.tile.fill(r_ub, 2.0)
+            if sel_ub[0, 0] == 0:
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_one_arm_join_consume(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+            tilelang.compile(partial_one_arm_join_consume(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_one_arm_join_consume(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    sel0 = torch.zeros(1, 8, dtype=torch.int32).npu()
+    sel1 = torch.ones(1, 8, dtype=torch.int32).npu()
+    out = func(a, sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+    out = func(a, sel1)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), torch.full((K,), 2.0), rtol=0, atol=0)
+
+
+# ============================================================
+# 29) P0-2: branch-condition cross-VID uniformity
+# ============================================================
+
+
+def partial_constant_condition(BS, K, threads):
+    """A constant-true condition folds to unconditional code: the
+    marking is definite and the in-arm GM write merges on both vids."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            if 1 > 0:
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+            else:
+                T.tile.fill(r_ub, 9.0)
+                T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_constant_condition(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_constant_condition(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+def partial_split_condition(BS, K, threads):
+    """The condition reads a SPLIT [8,] buffer: vid0 and vid1 may read
+    different elements (SEL[0] vs SEL[4]) and take different arms, so
+    the in-arm merge (vid0 store + vid1 atomic_add) would be incomplete
+    — the arms cannot be treated as cross-VID exclusive. Rejected at
+    threads=2; correct at threads=1 (one vid, one branch)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), SEL: T.Tensor((8,), "int32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((8,), "int32")
+            T.copy(A, a_ub)
+            T.copy(SEL, sel_ub)
+            if sel_ub[0] == 0:
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+            else:
+                T.tile.fill(r_ub, 7.0)
+                T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_split_condition(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+            tilelang.compile(partial_split_condition(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_split_condition(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    sel0 = torch.zeros(8, dtype=torch.int32).npu()
+    out = func(a, sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+def divergent_branch_mechanism(BS, K, threads):
+    """No partial data: proves on real hardware that a split condition
+    makes the two vids take DIFFERENT arms — vid0 fills its half of O
+    with 1.0 (then) and vid1 fills its half with 2.0 (else). The
+    [1.0 x 16, 2.0 x 16] output pattern is the divergence evidence that
+    justifies rejecting partial merges under such conditions."""
+
+    @T.prim_func
+    def main(SEL: T.Tensor((8,), "int32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            o_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((8,), "int32")
+            T.copy(SEL, sel_ub)
+            if sel_ub[0] == 0:
+                T.tile.fill(o_ub, 1.0)
+            else:
+                T.tile.fill(o_ub, 2.0)
+            T.copy(o_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_divergent_branch_mechanism(threads):
+    BS, K = 64, 32
+    func = tilelang.compile(divergent_branch_mechanism(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    sel = torch.zeros(8, dtype=torch.int32).npu()
+    sel[4] = 1  # vid0 reads SEL[0]=0 (then), vid1 reads SEL[4]=1 (else)
+    out = func(sel)
+    torch.npu.synchronize()
+    got = out.cpu()
+    if threads == 2:
+        ref = torch.cat([torch.full((K // 2,), 1.0), torch.full((K // 2,), 2.0)])
+    else:
+        ref = torch.full((K,), 1.0)
+    torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
+# ============================================================
+# 30) P0-3: loop-execution guarantees
+# ============================================================
+
+
+def partial_loop_static_once(BS, K, threads):
+    """A provably-executing loop (constant extent 1): the in-loop
+    marking is definite for the post-loop consumer and the merge
+    fires."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.tile.fill(r_ub, 2.0)
+            for _ in range(1):
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_loop_static_once(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_loop_static_once(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+def partial_loop_static_multi(BS, K, threads):
+    """Constant extent 3: three overwriting reduces; the single
+    post-loop merge sums the final per-vid partials."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.tile.fill(r_ub, 2.0)
+            for _ in range(3):
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_loop_static_multi(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_loop_static_multi(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+def partial_loop_dynamic_extent(BS, K, threads):
+    """Runtime loop count from GM: the extent cannot be proven
+    positive, so the in-loop marking is not provably executed before
+    the post-loop read — rejected at threads=2 (with n=0 the fill would
+    be merged twice). At threads=1 both n=3 (reduce) and n=0 (fill) are
+    numerically correct."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), N: T.Tensor((1, 8), "int32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            n_ub = T.alloc_shared((1, 8), "int32")
+            T.copy(A, a_ub)
+            T.copy(N, n_ub)
+            T.tile.fill(r_ub, 2.0)
+            for _ in range(n_ub[0, 0]):
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_loop_dynamic_extent(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+            tilelang.compile(partial_loop_dynamic_extent(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_loop_dynamic_extent(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    n3 = torch.full((1, 8), 3, dtype=torch.int32).npu()
+    n0 = torch.zeros(1, 8, dtype=torch.int32).npu()
+    out = func(a, n3)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+    out = func(a, n0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), torch.full((K,), 2.0), rtol=0, atol=0)
+
+
+def partial_loop_dynamic_guaranteed(BS, K, threads):
+    """Runtime loop count clamped by max(n, 1): the analyzer proves the
+    extent >= 1, so the marking is guaranteed and the kernel compiles
+    with the merge."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), N: T.Tensor((1, 8), "int32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            n_ub = T.alloc_shared((1, 8), "int32")
+            T.copy(A, a_ub)
+            T.copy(N, n_ub)
+            T.tile.fill(r_ub, 2.0)
+            for _ in range(T.max(n_ub[0, 0], 1)):
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_loop_dynamic_guaranteed(setup_random_seed, threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_loop_dynamic_guaranteed(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    n3 = torch.full((1, 8), 3, dtype=torch.int32).npu()
+    n0 = torch.zeros(1, 8, dtype=torch.int32).npu()
+    out = func(a, n3)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+    out = func(a, n0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+def partial_nested_inner_zero_plan(BS, K, threads):
+    """Analysis-level: a provably-dead inner loop must not mark its
+    output partial (the outer loop keeps executing). End-to-end
+    execution of zero-extent loops containing reduces is blocked by an
+    unrelated codegen limitation (tmp workspace addressing), so the
+    dead-marking behavior is verified on the plan."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.tile.fill(r_ub, 2.0)
+            for _ in range(2):
+                for _ in range(0):
+                    T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [2])
+def test_vid_partial_nested_inner_zero_plan(threads):
+    BS, K = 64, 32
+    m = tvm.IRModule.from_expr(partial_nested_inner_zero_plan(BS, K, threads))
+    m = tilelang.transform.AscendInferBufferScope()(m)
+    m2 = tvm.get_global_func("tl.transform.VidDistributionAnalysis")()(m)
+    dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_distribution"].items()}
+    assert dist["r_ub"] != "partial_reduction", f"dead-loop marking leaked into the plan: {dist}"
+
+
+def partial_loop_static_zero_plan(BS, K, threads):
+    """Analysis-level: a provably-zero outer loop must not mark its
+    output partial (see partial_nested_inner_zero_plan for the codegen
+    limitation note)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.tile.fill(r_ub, 2.0)
+            for _ in range(0):
+                T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [2])
+def test_vid_partial_loop_static_zero_plan(threads):
+    BS, K = 64, 32
+    m = tvm.IRModule.from_expr(partial_loop_static_zero_plan(BS, K, threads))
+    m = tilelang.transform.AscendInferBufferScope()(m)
+    m2 = tvm.get_global_func("tl.transform.VidDistributionAnalysis")()(m)
+    dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_distribution"].items()}
+    assert dist["r_ub"] != "partial_reduction", f"dead-loop marking leaked into the plan: {dist}"
 
 
 if __name__ == "__main__":

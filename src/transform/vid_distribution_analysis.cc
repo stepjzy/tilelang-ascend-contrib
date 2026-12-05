@@ -62,16 +62,29 @@
  *  Path-dependent partial (loops + branches): phase 2 is a single
  *  statement-order pass over the control-flow tree flattened into ops.
  *  Every op records its enclosing loop chain and its then/else arm
- *  chain. A partial marking is only DEFINITELY visible to a read when
- *  the marking is textually before the read and the read sits inside
- *  the marking's arm chain; it is NEVER visible when they sit in
- *  opposite arms of a common conditional without a shared loop; every
- *  other combination (opposite arms inside a shared loop, sibling
- *  conditionals, a read after the join of the marking's conditional,
- *  loop-carried re-execution) makes the buffer state path-dependent —
- *  the read is rejected with an explicit diagnostic. Straight-line
- *  code (producers precede every consumer) never triggers it, and the
- *  scan is independent of the then/else visit order.
+ *  chain, and the collector records every conditional's condition and
+ *  every loop's extent. A buffer carries a LIST of marking sites
+ *  (PromotePartial records each distinct site), and every read is
+ *  classified through one shared PartialStateAt:
+ *
+ *    kPartial  — some marking is definitely executed before the read
+ *                (textual order, same arm chain, provably-executing
+ *                loops, uniform branch conditions on the read path),
+ *                or the maybe-markings cover BOTH arms of every
+ *                separating uniform conditional (join coverage);
+ *    kClean    — every marking is provably never visible (opposite
+ *                arms of a uniform conditional, or textually after
+ *                the read without a shared loop);
+ *    kAmbiguous— anything else (loop-carried, zero/unprovable loop
+ *                extents, sibling conditionals, join with partial
+ *                coverage, or branch conditions reading split data
+ *                that may diverge across vids and break the store+add
+ *                merge pairing) — rejected at threads>1.
+ *
+ *  Constant conditions are folded and zero-extent loops dropped at
+ *  collection, so dead sites never mark. Straight-line code (producers
+ *  precede every consumer) never triggers a rejection, and all scans
+ *  are independent of the then/else visit order.
  *
  *  All partial-safety rejections are gated on threads > 1: with a
  *  single vid there is no cross-vid merge, so every pattern is
@@ -284,6 +297,11 @@ class StatementCollector : public StmtExprVisitor {
 public:
   std::vector<OpRecord> ops;
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> ub_buffers;
+  // IfThenElse node -> its (non-constant) condition expression, and
+  // loop var -> extent: used by the solver for cross-VID condition
+  // uniformity and loop-execution proofs.
+  std::map<const void *, PrimExpr> if_conditions;
+  std::map<const void *, PrimExpr> loop_extents;
 
   explicit StatementCollector(std::function<bool(const Buffer &)> is_ub)
       : is_ub_(std::move(is_ub)) {}
@@ -299,12 +317,36 @@ private:
   }
 
   void VisitStmt_(const ForNode *op) final {
+    // A provably-zero-extent loop never executes: skip its body so its
+    // ops are neither marked as partial nor recorded as reads (a dead
+    // marking would otherwise corrupt the plan and the merge).
+    if (const IntImmNode *extent = op->extent.as<IntImmNode>()) {
+      if (extent->value == 0) {
+        return;
+      }
+    }
     loop_stack_.push_back(op->loop_var.get());
+    loop_extents[op->loop_var.get()] = op->extent;
     StmtExprVisitor::VisitStmt_(op);
     loop_stack_.pop_back();
   }
 
   void VisitStmt_(const IfThenElseNode *op) final {
+    // Constant conditions are folded: true -> the then arm is
+    // unconditional (no branch identity), false -> the then arm is
+    // dead and never recorded; the else arm applies symmetrically.
+    PrimExpr cond = arith::Analyzer().Simplify(op->condition);
+    if (const IntImmNode *c = cond.as<IntImmNode>()) {
+      if (c->value != 0) {
+        this->VisitStmt(op->then_case);
+        return;
+      }
+      if (op->else_case.defined()) {
+        this->VisitStmt(op->else_case.value());
+      }
+      return;
+    }
+    if_conditions[static_cast<const void *>(op)] = op->condition;
     // Visit the arms manually so each records its arm identity; the
     // condition carries no ops (conditions are BufferLoad/arithmetic
     // expressions, not the tile/copy/broadcast/reduce intrinsics).
@@ -354,9 +396,11 @@ public:
   DistributionSolver(
       const std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> &buffers,
       const std::vector<OpRecord> &ops, arith::Analyzer *analyzer,
-      int threads_cnt)
+      int threads_cnt, std::map<const void *, PrimExpr> if_conditions,
+      std::map<const void *, PrimExpr> loop_extents)
       : buffers_(buffers), ops_(ops), analyzer_(analyzer),
-        threads_cnt_(threads_cnt) {
+        threads_cnt_(threads_cnt), if_conditions_(std::move(if_conditions)),
+        loop_extents_(std::move(loop_extents)) {
     for (const Buffer &b : buffers) {
       int id = static_cast<int>(classes_.size());
       class_of_[b->name] = id;
@@ -924,25 +968,26 @@ private:
   // to a read at op `read_idx`:
   //
   //   kNever: the marking cannot have executed before the read —
-  //     opposite arms of a common conditional without a shared loop, or
-  //     textually after the read without a shared loop (each statement
-  //     executes at most once, in order).
+  //     textually after the read without a shared loop, or in the
+  //     opposite arm of a common conditional that is provably uniform
+  //     across vids (a non-uniform condition lets vid0 run then while
+  //     vid1 runs else, which breaks the store+add merge pairing, so
+  //     exclusivity can only be assumed for uniform conditions).
   //
   //   kDefinite: whenever the read executes, the marking has already
   //     executed — textually before AND every conditional guarding the
-  //     marking also guards the read with the same arm (the read sits
-  //     in the marking's arm chain). With a shared loop, earlier
-  //     iterations of the same statement order also satisfy this.
+  //     marking also guards the read with the same arm AND every loop
+  //     enclosing the marking but NOT the read provably executes at
+  //     least once AND the read's own branch conditions are uniform
+  //     (the cross-vid merge at a GM write in that arm must fire on
+  //     both vids).
   //
-  //   kMaybe: the marking executes on some paths and not others
-  //     relative to the read — opposite arms inside a shared loop
-  //     (cross-iteration), a sibling conditional, or a read after the
-  //     join of the marking's conditional. The single statement-order
-  //     pass cannot decide the buffer's state for this read.
+  //   kMaybe: everything else. Set-level coverage (PartialStateAt) may
+  //     still upgrade a maybe to definite when the markings of both
+  //     arms of every separating conditional cover all paths.
   enum class MarkingVisibility { kNever, kDefinite, kMaybe };
 
-  MarkingVisibility MarkingVisibilityOf(size_t mark_idx,
-                                        size_t read_idx) const {
+  MarkingVisibility MarkingVisibilityOf(size_t mark_idx, size_t read_idx) {
     const OpRecord &m = ops_[mark_idx];
     const OpRecord &r = ops_[read_idx];
     if (mark_idx > read_idx) {
@@ -952,37 +997,231 @@ private:
                                        : MarkingVisibility::kNever;
     }
     if (MutuallyExclusiveBranches(m, r)) {
-      return SharesEnclosingLoop(m, r) ? MarkingVisibility::kMaybe
-                                       : MarkingVisibility::kNever;
+      if (!SharesEnclosingLoop(m, r) && SharedOppositeIfsUniform(m, r)) {
+        return MarkingVisibility::kNever;
+      }
+      return MarkingVisibility::kMaybe;
     }
-    return BranchPathSubset(m.branch_path, r.branch_path)
-               ? MarkingVisibility::kDefinite
-               : MarkingVisibility::kMaybe;
+    if (BranchPathSubset(m.branch_path, r.branch_path) &&
+        MarkingGuaranteedBeforeRead(m, r) && ReadPathUniform(r)) {
+      return MarkingVisibility::kDefinite;
+    }
+    return MarkingVisibility::kMaybe;
   }
 
-  // The buffer's partial status AT THE CURRENT phase-2 op: definite
-  // markings only. Maybe-markings make the runtime state path-dependent
-  // and are rejected by ValidatePathDependentPartial after the pass.
-  bool EffectivePartial(const std::string &name) const {
-    auto it = partial_mark_ops_.find(name);
-    if (it == partial_mark_ops_.end()) {
-      return false;
+  // ---- Cross-VID branch-condition uniformity ----
+
+  // A condition (or loop extent) is uniform when every value it reads
+  // is identical on all vids: constants, free kernel scalar params
+  // (one launch passes the same scalars to every vid), loads of GM
+  // tensors (same address), loads of full-local / replicated UB
+  // buffers, and loop variables of loops whose extent is itself
+  // uniform. Split or partial UB data is NOT uniform.
+  bool IsUniformExpr(const PrimExpr &expr) {
+    bool uniform = true;
+    PostOrderVisit(expr, [this, &uniform](const ObjectRef &obj) {
+      if (!uniform) {
+        return;
+      }
+      if (const BufferLoadNode *load = obj.as<BufferLoadNode>()) {
+        const Buffer &buffer = load->buffer;
+        if (buffers_.count(buffer) == 0) {
+          return; // GM load: same address, same value on every vid.
+        }
+        const std::string &name = buffer->name;
+        if (partial_buffers_.count(name) > 0) {
+          uniform = false; // per-vid partial values differ
+        } else if (dim_one_.count(name) > 0) {
+          // full-local row vector: identical
+        } else {
+          int id = Find(name);
+          uniform = (id >= 0 && class_width_full_[id]);
+        }
+      } else if (const VarNode *var = obj.as<VarNode>()) {
+        auto it = loop_extents_.find(var);
+        if (it != loop_extents_.end()) {
+          uniform = IsUniformExpr(it->second);
+        }
+        // Free vars are kernel scalar params: identical on every vid.
+      }
+    });
+    return uniform;
+  }
+
+  bool IsUniformIf(const void *if_node) {
+    auto it = if_conditions_.find(if_node);
+    if (it == if_conditions_.end()) {
+      return true; // folded constant condition: uniform
     }
-    for (size_t mark_idx : it->second) {
-      if (MarkingVisibilityOf(mark_idx, phase2_op_idx_) ==
-          MarkingVisibility::kDefinite) {
-        return true;
+    return IsUniformExpr(it->second);
+  }
+
+  // Every conditional on the read's path must be uniform: a GM write
+  // (merge site) in a non-uniform arm fires on only some vids.
+  bool ReadPathUniform(const OpRecord &r) {
+    for (const auto &b : r.branch_path) {
+      if (!IsUniformIf(b.first)) {
+        return false;
       }
     }
-    return false;
+    return true;
   }
 
-  // Path-dependent partial diagnostic. Phase 2 is a single
-  // statement-order pass over a control-flow tree flattened into ops_.
-  // Any read whose buffer has a maybe-visible marking combines states
-  // from mutually exclusive paths (or loop iterations) that the pass
-  // cannot order: the read's safety decision cannot be proven for all
-  // executions, so reject instead of silently corrupting. Straight-line
+  // The conditionals where the two ops sit in opposite arms must be
+  // uniform before the arms may be treated as cross-VID exclusive.
+  bool SharedOppositeIfsUniform(const OpRecord &m, const OpRecord &r) {
+    for (const auto &bm : m.branch_path) {
+      for (const auto &br : r.branch_path) {
+        if (bm.first == br.first && bm.second != br.second) {
+          if (!IsUniformIf(bm.first)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  // ---- Loop-execution guarantees ----
+
+  // True when the loop provably executes at least once (constant
+  // positive extent, or an extent the analyzer proves >= 1). Zero
+  // extent loops are already skipped by the collector; symbolic or
+  // data-dependent extents cannot be proven and stay conservative.
+  bool LoopGuaranteedAtLeastOnce(const void *loop) {
+    auto it = loop_extents_.find(loop);
+    if (it == loop_extents_.end()) {
+      return false;
+    }
+    const PrimExpr &extent = it->second;
+    if (const IntImmNode *imm = extent.as<IntImmNode>()) {
+      return imm->value >= 1;
+    }
+    return analyzer_->CanProve(extent >= 1);
+  }
+
+  // The marking provably executes before the read: every loop that
+  // encloses the MARKING but not the READ must run at least once
+  // (loops enclosing both need no constraint — iteration order covers
+  // them, and zero iterations make both ops vacuous).
+  bool MarkingGuaranteedBeforeRead(const OpRecord &m, const OpRecord &r) {
+    for (const void *loop : m.loop_path) {
+      bool encloses_read = false;
+      for (const void *rl : r.loop_path) {
+        if (rl == loop) {
+          encloses_read = true;
+          break;
+        }
+      }
+      if (!encloses_read && !LoopGuaranteedAtLeastOnce(loop)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // ---- Set-level state: single source for EffectivePartial AND the
+  //      post-pass validation (identical control-flow semantics). ----
+  enum class ReadPartialState { kClean, kPartial, kAmbiguous };
+
+  // The maybe-markings cover every execution path of the read when each
+  // marking is conditioned on exactly ONE arm choice relative to the
+  // read, BOTH arms of every such conditional carry a marking, all
+  // involved loops provably execute, and the conditionals are uniform
+  // across vids (both vids take the same arm, so the per-path marking
+  // runs on BOTH vids and the merge sums consistent partials).
+  bool CoverageDefinite(const std::string &name, size_t read_idx) {
+    const OpRecord &r = ops_[read_idx];
+    const auto &marks = partial_mark_ops_.find(name)->second;
+    std::map<const void *, int> arm_choices; // if -> arms seen
+    for (size_t mark_idx : marks) {
+      if (mark_idx >= read_idx) {
+        continue; // must execute before the read
+      }
+      const OpRecord &m = ops_[mark_idx];
+      // The arm choices that condition this marking relative to the
+      // read's own context.
+      std::vector<std::pair<const void *, int>> diff;
+      for (const auto &bm : m.branch_path) {
+        bool in_read_path = false;
+        for (const auto &br : r.branch_path) {
+          if (bm.first == br.first && bm.second == br.second) {
+            in_read_path = true;
+            break;
+          }
+        }
+        if (!in_read_path) {
+          diff.push_back(bm);
+        }
+      }
+      // Unsupported coverage shapes (nested/multiple separating
+      // conditionals) stay conservative.
+      if (diff.size() != 1) {
+        return false;
+      }
+      if (!MarkingGuaranteedBeforeRead(m, r)) {
+        return false;
+      }
+      if (!IsUniformIf(diff[0].first)) {
+        return false;
+      }
+      auto it = arm_choices.find(diff[0].first);
+      if (it == arm_choices.end()) {
+        arm_choices.emplace(diff[0].first, 1 << diff[0].second);
+      } else {
+        it->second |= (1 << diff[0].second);
+      }
+    }
+    if (arm_choices.empty()) {
+      return false;
+    }
+    for (const auto &kv : arm_choices) {
+      if (kv.second != 0b11) {
+        return false; // only one arm marked: the other path stays clean
+      }
+    }
+    return ReadPathUniform(r);
+  }
+
+  // The buffer's partial status AT a given read: one classification
+  // shared by the in-pass checks and the post-pass validation.
+  ReadPartialState PartialStateAt(const std::string &name, size_t read_idx) {
+    auto it = partial_mark_ops_.find(name);
+    if (it == partial_mark_ops_.end() || it->second.empty()) {
+      return ReadPartialState::kClean;
+    }
+    bool any_maybe = false;
+    for (size_t mark_idx : it->second) {
+      switch (MarkingVisibilityOf(mark_idx, read_idx)) {
+      case MarkingVisibility::kDefinite:
+        return ReadPartialState::kPartial;
+      case MarkingVisibility::kMaybe:
+        any_maybe = true;
+        break;
+      case MarkingVisibility::kNever:
+        break;
+      }
+    }
+    if (any_maybe && CoverageDefinite(name, read_idx)) {
+      return ReadPartialState::kPartial;
+    }
+    return any_maybe ? ReadPartialState::kAmbiguous : ReadPartialState::kClean;
+  }
+
+  // The buffer's partial status AT THE CURRENT phase-2 op. During the
+  // pass only the markings recorded so far exist; markings recorded
+  // later can only turn a clean decision into an ambiguous one, which
+  // the post-pass rejects — the post-pass is the authority.
+  bool EffectivePartial(const std::string &name) {
+    return PartialStateAt(name, phase2_op_idx_) ==
+           ReadPartialState::kPartial;
+  }
+
+  // Path-dependent partial diagnostic. Any read whose buffer state is
+  // ambiguous combines states from paths the statement-order pass
+  // cannot order or prove (loop-carried, branch-dependent, loops that
+  // may execute zero times, or a branch condition that may diverge
+  // across vids): reject instead of silently corrupting. Straight-line
   // code (producers precede every consumer, no conditionals) never
   // triggers this.
   void ValidatePathDependentPartial() {
@@ -990,28 +1229,24 @@ private:
       return; // No merge: every path is numerically correct.
     }
     for (const auto &read : reads_) {
-      auto mark = partial_mark_ops_.find(read.first);
-      if (mark == partial_mark_ops_.end()) {
-        continue;
-      }
       for (size_t read_idx : read.second) {
-        for (size_t mark_idx : mark->second) {
-          if (MarkingVisibilityOf(mark_idx, read_idx) ==
-              MarkingVisibility::kMaybe) {
-            LOG(FATAL)
-                << "[vid_distribution] buffer '" << read.first
-                << "' has a path-dependent partial-reduction state: it is "
-                   "marked partial at a statement that this reader is not "
-                   "provable to follow or exclude (loop-carried or "
-                   "branch-dependent control flow: opposite arms of a "
-                   "shared loop, a sibling conditional, or a read after "
-                   "the join of the marking's conditional). The "
-                   "statement-order partial analysis cannot validate "
-                   "this read. Drain the partial to GM at the join, hoist "
-                   "the producer/consumer into the same arm, or use "
-                   "threads=1.";
-          }
+        if (PartialStateAt(read.first, read_idx) !=
+            ReadPartialState::kAmbiguous) {
+          continue;
         }
+        LOG(FATAL)
+            << "[vid_distribution] buffer '" << read.first
+            << "' has a path-dependent partial-reduction state at this "
+               "reader (loop-carried or branch-dependent control flow): "
+               "the marking is neither provably executed before it on "
+               "every path (a loop that may execute zero times or whose "
+               "extent cannot be proven positive), nor provably excluded "
+               "(opposite arms of a uniform conditional), nor covered on "
+               "all paths (both arms marked with uniform conditions). A "
+               "branch condition reading split data may also make the "
+               "vids take different arms, breaking the store+add merge "
+               "pairing. Drain the partial to GM at the join, hoist the "
+               "producer, or use threads=1.";
       }
     }
   }
@@ -1449,6 +1684,11 @@ private:
         clear_flag = flag->value != 0;
       }
     }
+    if (!clear_flag) {
+      // The accumulator (out) is also a READ: its state must be
+      // classified like any other consumer input.
+      RecordRead(out);
+    }
     if (!clear_flag && !EffectivePartial(out)) {
       FatalPartial(
           "[vid_distribution] reduce(dim=0, clear=False) accumulates onto "
@@ -1498,13 +1738,24 @@ private:
     }
   }
 
+  // partial_buffers_ (for the final plan) and partial_mark_ops_ (for
+  // the control-flow visibility analysis) are DIFFERENT dedup domains:
+  // a buffer marked in both arms of a conditional must record BOTH
+  // sites, or the second arm's consumers would only see the first
+  // arm's marking (kNever) and be falsely checked as clean. Dedup per
+  // (buffer, op): phase 2 processes ops in order, so the last entry
+  // suffices. Dead sites (zero-extent loops, constant-false arms) are
+  // already skipped by the collector and never reach this.
   bool PromotePartial(const std::string &buffer) {
-    if (partial_buffers_.count(buffer) > 0) {
-      return false;
+    bool newly_marked = partial_buffers_.count(buffer) == 0;
+    if (newly_marked) {
+      partial_buffers_.insert(buffer);
     }
-    partial_buffers_.insert(buffer);
-    partial_mark_ops_[buffer].push_back(phase2_op_idx_);
-    return true;
+    auto &sites = partial_mark_ops_[buffer];
+    if (sites.empty() || sites.back() != phase2_op_idx_) {
+      sites.push_back(phase2_op_idx_);
+    }
+    return newly_marked;
   }
 
   VidDistribution Compose(const std::string &buffer, int root_id) {
@@ -1540,6 +1791,11 @@ private:
   size_t phase2_op_idx_ = 0;
   std::map<std::string, std::vector<size_t>> reads_;
   std::map<std::string, std::vector<size_t>> partial_mark_ops_;
+
+  // Control-flow facts from the collector: IfThenElse conditions and
+  // loop extents, keyed by node identity.
+  std::map<const void *, PrimExpr> if_conditions_;
+  std::map<const void *, PrimExpr> loop_extents_;
 };
 
 } // namespace
@@ -1578,7 +1834,8 @@ PrimFunc RunVidDistributionAnalysis(PrimFunc f) {
   collector(f->body);
 
   DistributionSolver solver(collector.ub_buffers, collector.ops, &analyzer,
-                            ParseThreadsCount(f));
+                            ParseThreadsCount(f), collector.if_conditions,
+                            collector.loop_extents);
   VidDistributionPlan plan = solver.Solve();
 
   PrimFuncNode *fptr = f.CopyOnWrite();
