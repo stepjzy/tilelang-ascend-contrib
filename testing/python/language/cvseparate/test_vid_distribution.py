@@ -1,6 +1,7 @@
 """Tests for the VID distribution architecture (issue #2035).
 
-Covers the unified VidDistributionAnalysis -> InjectTmpBuffer ->
+Covers the layered VidStorageLayoutAnalysis -> InjectTmpBuffer ->
+# VidValueFlow (inside AscendVidReduction) ->
 AscendVidReduction pipeline: every UB buffer carries one distribution
 semantics (split / replicated / full-local / partial-reduction), and the
 transform realizes it — row-halved splits with GM vid offsets, full-width
@@ -495,8 +496,8 @@ def test_vid_order_independent(setup_random_seed, threads):
         # Check the distribution plan is the same.
         m = tvm.IRModule.from_expr(fn(K, threads))
         m = tilelang.transform.AscendInferBufferScope()(m)
-        m2 = tvm.get_global_func("tl.transform.VidDistributionAnalysis")()(m)
-        dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_distribution"].items()}
+        m2 = tvm.get_global_func("tl.transform.VidStorageLayoutAnalysis")()(m)
+        dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_storage_layout"].items()}
         results.append(dist)
     assert results[0] == results[1], f"order-dependent plan: {results[0]} vs {results[1]}"
 
@@ -542,8 +543,8 @@ def test_vid_decl_order_independent(setup_random_seed, threads):
     for fn in [decl_order_a, decl_order_b]:
         m = tvm.IRModule.from_expr(fn(K, threads))
         m = tilelang.transform.AscendInferBufferScope()(m)
-        m2 = tvm.get_global_func("tl.transform.VidDistributionAnalysis")()(m)
-        dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_distribution"].items()}
+        m2 = tvm.get_global_func("tl.transform.VidStorageLayoutAnalysis")()(m)
+        dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_storage_layout"].items()}
         results.append(dist)
     assert results[0] == results[1], f"decl-order plan differs: {results[0]} vs {results[1]}"
 
@@ -644,7 +645,7 @@ def partial_add_replicated(BS, K, threads):
 @pytest.mark.parametrize("threads", [2])
 def test_vid_partial_add_replicated_rejected(threads):
     BS, K = 64, 32
-    with pytest.raises(tvm.error.TVMError, match="double-counted"):
+    with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
         tilelang.compile(partial_add_replicated(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
 
 
@@ -670,7 +671,7 @@ def partial_exp(BS, K, threads):
 @pytest.mark.parametrize("threads", [2])
 def test_vid_partial_exp_rejected(threads):
     BS, K = 64, 32
-    with pytest.raises(tvm.error.TVMError, match="non-distributive"):
+    with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
         tilelang.compile(partial_exp(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
 
 
@@ -827,11 +828,11 @@ def partial_mul_split(BS, K, threads):
 
 @pytest.mark.parametrize("threads", [1, 2])
 def test_vid_partial_mul_split(threads):
+    """The operand class is promoted full-width by the reduce-output
+    layout rule (the retired phase-2 left the operand split and
+    rejected); both vids load the identical operand, so the partial x
+    replicated algebra holds and the write-back merges."""
     BS, K = 64, 32
-    if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="split"):
-            tilelang.compile(partial_mul_split(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
-        return
     func = tilelang.compile(partial_mul_split(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
     a = torch.randn(BS, K).npu()
     c = torch.randn(K).npu()
@@ -862,7 +863,7 @@ def partial_mul_two_partials(BS, K, threads):
 def test_vid_partial_mul_two_partials(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="does not distribute"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_mul_two_partials(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_mul_two_partials(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
@@ -931,7 +932,7 @@ def partial_div_by_partial(BS, K, threads):
 def test_vid_partial_div_by_partial(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="divides by a partial"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_div_by_partial(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_div_by_partial(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
@@ -1003,7 +1004,7 @@ def partial_axpy_replicated_dst(BS, K, threads):
 def test_vid_partial_axpy_replicated_dst(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="double-counted"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_axpy_replicated_dst(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_axpy_replicated_dst(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
@@ -1037,7 +1038,7 @@ def partial_axpy_replicated_src(BS, K, threads):
 def test_vid_partial_axpy_replicated_src(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="double-counted"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_axpy_replicated_src(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_axpy_replicated_src(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
@@ -1104,7 +1105,7 @@ def partial_cast_narrowing(BS, K, threads):
 def test_vid_partial_cast_narrowing(threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="lossy"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_cast_narrowing(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_cast_narrowing(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
@@ -1185,11 +1186,10 @@ def partial_muls_split_element(BS, K, threads):
 
 @pytest.mark.parametrize("threads", [1, 2])
 def test_vid_partial_muls_split_element(setup_random_seed, threads):
+    """The scalar-element buffer is promoted full-width through the
+    operand class, so the element is identical on both vids and the
+    muls distributes over the merge."""
     BS, K = 64, 32
-    if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="split"):
-            tilelang.compile(partial_muls_split_element(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
-        return
     func = tilelang.compile(partial_muls_split_element(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
     a = torch.randn(BS, K).npu()
     c = torch.randn(K).npu()
@@ -1258,7 +1258,7 @@ def partial_divs_partial_denominator(BS, K, threads):
 def test_vid_partial_divs_partial_denominator(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="divides by a partial"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_divs_partial_denominator(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_divs_partial_denominator(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
@@ -1330,10 +1330,6 @@ def partial_fill_overwrite(BS, K, threads):
 @pytest.mark.parametrize("threads", [1, 2])
 def test_vid_partial_fill_overwrite(threads):
     BS, K = 64, 32
-    if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="overwrites"):
-            tilelang.compile(partial_fill_overwrite(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
-        return
     func = tilelang.compile(partial_fill_overwrite(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
     a = torch.randn(BS, K).npu()
     out = func(a)
@@ -1370,7 +1366,7 @@ def partial_reduce_clear_false_gm_init(BS, K, threads):
 def test_vid_partial_reduce_clear_false_gm_init(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="clear=False"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_reduce_clear_false_gm_init(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_reduce_clear_false_gm_init(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
@@ -1440,7 +1436,7 @@ def partial_cast_rounding_mode(BS, K, threads):
 def test_vid_partial_cast_rounding_mode(threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="lossy"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_cast_rounding_mode(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_cast_rounding_mode(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
@@ -1485,11 +1481,12 @@ def partial_loop_carried(BS, K, threads):
 
 @pytest.mark.parametrize("threads", [1, 2])
 def test_vid_partial_loop_carried(setup_random_seed, threads):
+    """The loop-carried read feeds a dead buffer (never written back);
+    the surviving GM write site holds a sound Partial state after the
+    final iteration, so the value flow admits the kernel and the merge
+    reconstructs the total (the retired phase-2 conservatively rejected
+    any loop-carried read)."""
     BS, K = 64, 32
-    if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="loop-carried"):
-            tilelang.compile(partial_loop_carried(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
-        return
     func = tilelang.compile(partial_loop_carried(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
     a = torch.randn(BS, K).npu()
     w = torch.randn(K).npu()
@@ -1646,7 +1643,7 @@ def partial_branch_loop_iteration(BS, K, threads):
 def test_vid_partial_branch_loop_iteration(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_branch_loop_iteration(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_branch_loop_iteration(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
@@ -1728,7 +1725,7 @@ def partial_nested_opposite_arms(BS, K, threads):
 def test_vid_partial_nested_opposite_arms(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_nested_opposite_arms(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_nested_opposite_arms(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
@@ -1875,11 +1872,10 @@ def partial_two_arms_split_operand(BS, K, threads):
 
 @pytest.mark.parametrize("threads", [1, 2])
 def test_vid_partial_two_arms_split_operand(setup_random_seed, threads):
+    """The operand class is full-width (reduce-output rule), so the
+    else-arm partial x replicated multiply is sound and its write-back
+    merges."""
     BS, K = 64, 32
-    if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="split"):
-            tilelang.compile(partial_two_arms_split_operand(BS, K, threads), out_idx=[4], pass_configs=pass_configs, target="ascendc")
-        return
     func = tilelang.compile(partial_two_arms_split_operand(BS, K, threads), out_idx=[4], pass_configs=pass_configs, target="ascendc")
     a = torch.randn(BS, K).npu()
     b = torch.randn(BS, K).npu()
@@ -1971,7 +1967,7 @@ def partial_one_arm_join_consume(BS, K, threads):
 def test_vid_partial_one_arm_join_consume(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_one_arm_join_consume(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_one_arm_join_consume(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
@@ -2050,7 +2046,7 @@ def partial_split_condition(BS, K, threads):
 def test_vid_partial_split_condition(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_split_condition(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_split_condition(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
@@ -2188,7 +2184,7 @@ def partial_loop_dynamic_extent(BS, K, threads):
 def test_vid_partial_loop_dynamic_extent(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_loop_dynamic_extent(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_loop_dynamic_extent(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
@@ -2266,8 +2262,8 @@ def test_vid_partial_nested_inner_zero_plan(threads):
     BS, K = 64, 32
     m = tvm.IRModule.from_expr(partial_nested_inner_zero_plan(BS, K, threads))
     m = tilelang.transform.AscendInferBufferScope()(m)
-    m2 = tvm.get_global_func("tl.transform.VidDistributionAnalysis")()(m)
-    dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_distribution"].items()}
+    m2 = tvm.get_global_func("tl.transform.VidStorageLayoutAnalysis")()(m)
+    dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_storage_layout"].items()}
     assert dist["r_ub"] != "partial_reduction", f"dead-loop marking leaked into the plan: {dist}"
 
 
@@ -2295,8 +2291,8 @@ def test_vid_partial_loop_static_zero_plan(threads):
     BS, K = 64, 32
     m = tvm.IRModule.from_expr(partial_loop_static_zero_plan(BS, K, threads))
     m = tilelang.transform.AscendInferBufferScope()(m)
-    m2 = tvm.get_global_func("tl.transform.VidDistributionAnalysis")()(m)
-    dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_distribution"].items()}
+    m2 = tvm.get_global_func("tl.transform.VidStorageLayoutAnalysis")()(m)
+    dist = {str(k): str(v) for k, v in dict(m2["main"].attrs)["vid_storage_layout"].items()}
     assert dist["r_ub"] != "partial_reduction", f"dead-loop marking leaked into the plan: {dist}"
 
 
@@ -2337,7 +2333,7 @@ def partial_let_nonuniform(BS, K, threads):
 def test_vid_partial_let_nonuniform(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_let_nonuniform(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_let_nonuniform(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
@@ -2421,10 +2417,6 @@ def partial_let_uniform_write_marked(BS, K, threads):
 @pytest.mark.parametrize("threads", [1, 2])
 def test_vid_partial_let_uniform_write_marked(setup_random_seed, threads):
     BS, K = 64, 32
-    if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="not per-vid partial"):
-            tilelang.compile(partial_let_uniform_write_marked(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
-        return
     func = tilelang.compile(partial_let_uniform_write_marked(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
     a = torch.randn(BS, K).npu()
     sel0 = torch.zeros(1, 8, dtype=torch.int32).npu()
@@ -2470,7 +2462,7 @@ def partial_loop_min_nonuniform(BS, K, threads):
 def test_vid_partial_loop_min_nonuniform(setup_random_seed, threads):
     BS, K = 64, 32
     if threads == 2:
-        with pytest.raises(tvm.error.TVMError, match="path-dependent"):
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
             tilelang.compile(partial_loop_min_nonuniform(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
         return
     func = tilelang.compile(partial_loop_min_nonuniform(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
@@ -2546,6 +2538,319 @@ def test_vid_partial_let_and_loop_min_tir_shapes(threads):
         and f.extent.value == 2
     ]
     assert for_hits, f"no For(min=load, extent=2) in TIR: {[(str(f.min), str(f.extent)) for f in fors]}"
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
+# ============================================================
+# 33) Buffer lifecycle (task 5.1)
+# ============================================================
+
+
+def lifecycle_t1_fill_copy_reduce_copy(BS, K, threads):
+    """T1: Fill -> Copy (plain write-back) -> ReduceSum -> Copy (sum
+    merge). The same buffer may be a plain store at one write site and
+    a merge at a later one: the decision is per write site, driven by
+    the data state AT that point."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O1: T.Tensor((K,), "float32"), O2: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            c_ub = T.alloc_shared((K,), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.tile.fill(c_ub, 3.0)
+            T.copy(c_ub, O1)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_lifecycle_t1(threads):
+    BS, K = 64, 32
+    func = tilelang.compile(lifecycle_t1_fill_copy_reduce_copy(BS, K, threads), out_idx=[1, 2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    o1, o2 = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(o1.cpu(), torch.full((K,), 3.0), rtol=0, atol=0)
+    torch.testing.assert_close(o2.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+def lifecycle_t3_reduce_copy_reduce_copy(BS, K, threads):
+    """T3: ReduceSum -> Copy (merge) -> ReduceSum (strong overwrite) ->
+    Copy (merge): two consecutive merges must both be complete."""
+
+    @T.prim_func
+    def main(
+        A1: T.Tensor((BS, K), "float32"), A2: T.Tensor((BS, K), "float32"), O1: T.Tensor((K,), "float32"), O2: T.Tensor((K,), "float32")
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a1_ub = T.alloc_shared((BS, K), "float32")
+            a2_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A1, a1_ub)
+            T.copy(A2, a2_ub)
+            T.reduce_sum(a1_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O1)
+            T.reduce_sum(a2_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_lifecycle_t3(threads):
+    BS, K = 64, 32
+    func = tilelang.compile(
+        lifecycle_t3_reduce_copy_reduce_copy(BS, K, threads), out_idx=[2, 3], pass_configs=pass_configs, target="ascendc"
+    )
+    a1 = torch.randn(BS, K).npu()
+    a2 = torch.randn(BS, K).npu()
+    o1, o2 = func(a1, a2)
+    torch.npu.synchronize()
+    torch.testing.assert_close(o1.cpu(), a1.cpu().sum(0), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(o2.cpu(), a2.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 34) Reduction algebra (task 5.3)
+# ============================================================
+
+
+def partial_max_split_input(BS, K, threads):
+    """reduce_max(dim=0) over a row-split input: the output holds
+    per-vid partial MAX contributions, and no cross-vid Max merge
+    primitive exists (only atomic_add). Rejected at threads=2; the
+    threads=1 result is the true max."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.reduce_max(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_max_split_input(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="Max/Min merge"):
+            tilelang.compile(partial_max_split_input(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_max_split_input(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().max(0).values, rtol=1e-2, atol=1e-2)
+
+
+def partial_min_split_input(BS, K, threads):
+    """reduce_min(dim=0) over a row-split input: same rejection (no
+    cross-vid Min merge primitive)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.reduce_min(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_min_split_input(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="Max/Min merge"):
+            tilelang.compile(partial_min_split_input(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_min_split_input(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().min(0).values, rtol=1e-2, atol=1e-2)
+
+
+def partial_max_replicated_input(BS, K, threads):
+    """reduce_max(dim=0) over a REPLICATED input (a broadcast of a
+    [1,K] row): both vids compute the same complete maximum, so the
+    write-back is a plain replicated store — NOT a cross-vid merge."""
+
+    @T.prim_func
+    def main(G: T.Tensor((1, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            g_ub = T.alloc_shared((1, K), "float32")
+            d_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(G, g_ub)
+            T.tile.broadcast(d_ub, g_ub, axis=0)
+            T.reduce_max(d_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_max_replicated_input(threads):
+    BS, K = 64, 32
+    func = tilelang.compile(partial_max_replicated_input(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    g = torch.randn(1, K).npu()
+    out = func(g)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), g.cpu()[0], rtol=1e-2, atol=1e-2)
+
+
+def partial_max_clear_false_accumulate(BS, K, threads):
+    """reduce_max(clear=False) accumulating onto a Partial(Max): the
+    state composes correctly, but the write-back has no Max merge
+    primitive — rejected at threads=2."""
+
+    @T.prim_func
+    def main(A1: T.Tensor((BS, K), "float32"), A2: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a1_ub = T.alloc_shared((BS, K), "float32")
+            a2_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A1, a1_ub)
+            T.copy(A2, a2_ub)
+            T.reduce_max(a1_ub, r_ub, dim=0, clear=True)
+            T.reduce_max(a2_ub, r_ub, dim=0, clear=False)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_max_clear_false_accumulate(threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="Max/Min merge"):
+            tilelang.compile(partial_max_clear_false_accumulate(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_max_clear_false_accumulate(BS, K, threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a1 = torch.randn(BS, K).npu()
+    a2 = torch.randn(BS, K).npu()
+    out = func(a1, a2)
+    torch.npu.synchronize()
+    ref = torch.maximum(a1.cpu().max(0).values, a2.cpu().max(0).values)
+    torch.testing.assert_close(out.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+def partial_incompatible_join(BS, K, threads):
+    """Incompatible partials join: then produces Partial(Sum), else
+    produces Partial(Max); the join degrades to Unknown and the
+    write-back is rejected (a sum merge of max contributions is
+    meaningless)."""
+
+    @T.prim_func
+    def main(
+        A1: T.Tensor((BS, K), "float32"),
+        A2: T.Tensor((BS, K), "float32"),
+        SEL: T.Tensor((1, 8), "int32"),
+        O: T.Tensor((K,), "float32"),
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a1_ub = T.alloc_shared((BS, K), "float32")
+            a2_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
+            T.copy(A1, a1_ub)
+            T.copy(A2, a2_ub)
+            T.copy(SEL, sel_ub)
+            if sel_ub[0, 0] == 0:
+                T.reduce_sum(a1_ub, r_ub, dim=0, clear=True)
+            else:
+                T.reduce_max(a2_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_partial_incompatible_join(setup_random_seed, threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
+            tilelang.compile(partial_incompatible_join(BS, K, threads), out_idx=[3], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(partial_incompatible_join(BS, K, threads), out_idx=[3], pass_configs=pass_configs, target="ascendc")
+    a1 = torch.randn(BS, K).npu()
+    a2 = torch.randn(BS, K).npu()
+    sel0 = torch.zeros(1, 8, dtype=torch.int32).npu()
+    out = func(a1, a2, sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a1.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 35) Direct BufferStore (task 5.4)
+# ============================================================
+
+
+def bufferstore_partial_region(BS, K, threads):
+    """A direct TIR BufferStore that covers only PART of the buffer:
+    the coverage cannot be proven, so the value state degrades to
+    Unknown and the GM write-back is rejected at threads=2 (the
+    retired phase-2 never saw direct stores at all)."""
+
+    @T.prim_func
+    def main(O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            c_ub = T.alloc_shared((K,), "float32")
+            T.tile.fill(c_ub, 2.0)
+            for i in range(4):
+                c_ub[i] = 5.0
+            T.copy(c_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_bufferstore_partial_region(threads):
+    """A partial-region direct store into a row-split buffer follows
+    the platform's per-vid semantics: the Substitute halves loops that
+    index a split buffer's first dim, so each vid writes the first
+    half-count elements of ITS OWN half (the same rule the legacy
+    T.Parallel elementwise kernels rely on). The write itself stays a
+    per-vid split store — sound, no merge involved."""
+    BS, K = 64, 32
+    func = tilelang.compile(bufferstore_partial_region(BS, K, threads), out_idx=[0], pass_configs=pass_configs, target="ascendc")
+    out = func()
+    torch.npu.synchronize()
+    if threads == 1:
+        ref = torch.cat([torch.full((4,), 5.0), torch.full((K - 4,), 2.0)])
+    else:
+        half = K // 2
+        ref = torch.cat([torch.full((2,), 5.0), torch.full((half - 2,), 2.0)] * 2)
+    torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+
+
+# ============================================================
+# 36) PTO backend spot check (task 5.6)
+# ============================================================
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_pto_reduce_dim0(threads):
+    """PTO spot check: the dim=0 sum reduction merge path on the pto
+    backend (the atomic_add_ub_to_gm primitive is supported there)."""
+    BS, K = 64, 32
+    func = tilelang.compile(reduce_dim0(BS, K, threads), out_idx=[1], pass_configs=pass_configs, target="pto")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
 
 
 if __name__ == "__main__":

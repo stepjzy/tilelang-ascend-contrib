@@ -441,16 +441,24 @@ def AscendLowerParallelToVector():
     return _ffi_api.AscendLowerParallelToVector()  # type: ignore
 
 
-def VidDistributionAnalysis():
-    """Assign every UB buffer of a threads=2 kernel a distribution semantics.
+def VidStorageLayoutAnalysis():
+    """Assign every UB buffer of a threads=2 kernel a storage layout.
 
-    The analysis builds the producer/consumer dependency graph over the
-    UB buffers and solves the split/replicate constraints with a worklist,
-    storing the result in the "vid_distribution" PrimFunc attribute. The
-    plan is the single source of truth consumed by InjectTmpBuffer,
-    AscendVidReduction and AscendWorkspaceReduction.
+    Layer 1 of the VID architecture: the analysis builds the
+    producer/consumer dependency graph over the UB buffers and solves
+    the row-split/full-width constraints with a worklist, storing the
+    result in the "vid_storage_layout" PrimFunc attribute. The layout
+    is the physical allocation/GM-access truth consumed by
+    InjectTmpBuffer, AscendVidReduction and AscendWorkspaceReduction;
+    the runtime data semantics (replicated / partitioned / partial)
+    are solved by the layer-2 value flow inside AscendVidReduction.
     """
-    return tvm.get_global_func("tl.transform.VidDistributionAnalysis")()  # type: ignore
+    return tvm.get_global_func("tl.transform.VidStorageLayoutAnalysis")()  # type: ignore
+
+
+def VidDistributionAnalysis():
+    """Deprecated alias of VidStorageLayoutAnalysis."""
+    return VidStorageLayoutAnalysis()
 
 
 def AscendVidReduction():

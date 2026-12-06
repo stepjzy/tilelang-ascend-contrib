@@ -49,8 +49,8 @@ def allow_vectorize(pass_ctx: PassContext | None = None) -> bool:
 def LowerAndLegalize(mod: IRModule, target: Target) -> IRModule:
     # Workspace sizing must see the same UB scopes as VidReduction.
     mod = tilelang.transform.AscendInferBufferScope()(mod)
-    # Assign the VID distribution semantics before any pass consumes them.
-    mod = tilelang.transform.VidDistributionAnalysis()(mod)
+    # Layer 1: assign the VID storage layout before any pass consumes it.
+    mod = tilelang.transform.VidStorageLayoutAnalysis()(mod)
     # allocate the tmp buffer for vector api
     mod = tilelang.transform.InjectTmpBuffer(target, plan_vid_reduction=True)(mod)
     # Vid reduction

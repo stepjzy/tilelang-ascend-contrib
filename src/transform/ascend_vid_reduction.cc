@@ -5,11 +5,12 @@
  * \file ascend_vid_reduction.cc
  * \brief host specialized for Ascend npu
  *
- * This pass realizes the VidDistributionPlan produced by
+ * This pass realizes the VidStorageLayoutPlan produced by
  * VidDistributionAnalysis: every UB buffer is transformed according to its
- * assigned semantics (kSplit row-halving with GM vid offsets,
- * kReplicated/kFullLocal full-width with idempotent stores,
- * kPartialReduction full-width partials with an explicit cross-vid merge
+ * assigned storage layouts (kRowSplit row-halving with GM vid offsets,
+ * kFullWidth/kFullLocal full-width) plus the PER-WRITE-SITE writeback
+ * decisions of the layer-2 value flow (split stores, replicated
+ * stores, cross-vid sum merges with their flag handshake)
  * on the GM write-back). All decisions come from the single plan
  * attribute; the pass itself contains no per-op heuristic.
  */
@@ -29,6 +30,7 @@
 #include "./common/ascend_vid_reduction.h"
 #include "./common/collector.h"
 #include "./common/vid_distribution.h"
+#include "./vid_value_flow_analysis.h"
 
 #include <sstream>
 #include <string>
@@ -118,13 +120,13 @@ public:
     bool has_plan = false;
     if (f->attrs.defined()) {
       auto attrs = f->attrs->dict;
-      auto it = attrs.find(String(kVidDistributionAttr));
+      auto it = attrs.find(String(kVidStorageLayoutAttr));
       if (it != attrs.end()) {
-        VidDistributionPlan dist = VidDistributionPlan::FromAttr(
+        VidStorageLayoutPlan dist = VidStorageLayoutPlan::FromAttr(
             Downcast<Map<String, ObjectRef>>((*it).second));
         class Visitor : public StmtExprVisitor {
         public:
-          explicit Visitor(const VidDistributionPlan &dist) : dist_(dist) {}
+          explicit Visitor(const VidStorageLayoutPlan &dist) : dist_(dist) {}
           AscendVidReductionPlan out;
           int threads_cnt = 1;
           void VisitStmt_(const AttrStmtNode *op) final {
@@ -146,7 +148,7 @@ public:
               AscendVidReductionInfo info;
               const std::string src_name =
                   UbNameFromAccessPtr(op->args[2], dist_);
-              if (dist_.Get(src_name) == VidDistribution::kSplit) {
+              if (dist_.Get(src_name) == VidStorageLayout::kRowSplit) {
                 info.source_divisor = 2;
               }
               const auto *workspace = op->args[3].as<CallNode>();
@@ -154,9 +156,9 @@ public:
                   workspace && workspace->op.same_as(builtin::tvm_access_ptr());
               const std::string ws_name =
                   has_explicit ? UbNameFromAccessPtr(op->args[3], dist_) : "";
-              const VidDistribution ws_sem =
-                  dist_.Get(ws_name, /*default*/ VidDistribution::kSplit);
-              if (ws_sem == VidDistribution::kSplit) {
+              const VidStorageLayout ws_sem =
+                  dist_.Get(ws_name, /*default*/ VidStorageLayout::kRowSplit);
+              if (ws_sem == VidStorageLayout::kRowSplit) {
                 info.workspace_divisor = 2;
               }
               out.emplace(op, info);
@@ -165,7 +167,7 @@ public:
               const std::string dst_name =
                   UbNameFromAccessPtr(op->args[1], dist_);
               if (dst_name.empty() ||
-                  dist_.Get(dst_name) == VidDistribution::kSplit) {
+                  dist_.Get(dst_name) == VidStorageLayout::kRowSplit) {
                 // Split or GM destination: the injected tmp follows the
                 // destination's halving.
                 info.workspace_divisor = 2;
@@ -178,7 +180,7 @@ public:
         private:
           static std::string
           UbNameFromAccessPtr(const PrimExpr &arg,
-                              const VidDistributionPlan &dist) {
+                              const VidStorageLayoutPlan &dist) {
             if (const CallNode *call = arg.as<CallNode>()) {
               if (call->op.same_as(builtin::tvm_access_ptr()) &&
                   call->args.size() >= 2) {
@@ -193,7 +195,7 @@ public:
             }
             return "";
           }
-          const VidDistributionPlan &dist_;
+          const VidStorageLayoutPlan &dist_;
         };
         Visitor visitor(dist);
         visitor(f->body);
@@ -245,17 +247,51 @@ public:
     return plan;
   }
 
+  static int ThreadsCount(const PrimFunc &f) {
+    class Counter : public StmtExprVisitor {
+    public:
+      void VisitStmt_(const AttrStmtNode *op) final {
+        if (op->attr_key == tvm::tir::attr::thread_extent) {
+          if (const IterVarNode *iv = op->node.as<IterVarNode>()) {
+            if (iv->thread_tag == "threadIdx.x") {
+              if (const IntImmNode *v = op->value.as<IntImmNode>()) {
+                threads_cnt = v->value;
+              }
+            }
+          }
+        }
+        StmtExprVisitor::VisitStmt_(op);
+      }
+      int threads_cnt = 1;
+    };
+    Counter counter;
+    counter(f->body);
+    return counter.threads_cnt;
+  }
+
   static PrimFunc Substitute(PrimFunc f, PassContext ctx) {
     arith::Analyzer analyzer;
     AscendVidReduction substituter(&analyzer);
 
+    VidStorageLayoutPlan layout;
     if (f->attrs.defined()) {
       auto attrs = f->attrs->dict;
-      auto it = attrs.find(String(kVidDistributionAttr));
+      auto it = attrs.find(String(kVidStorageLayoutAttr));
       if (it != attrs.end()) {
-        substituter.dist_ = VidDistributionPlan::FromAttr(
+        layout = VidStorageLayoutPlan::FromAttr(
             Downcast<Map<String, ObjectRef>>((*it).second));
       }
+    }
+    substituter.layout_ = layout;
+
+    // Layer 2: value flow + per-write-site writeback decisions on the
+    // UNMUTATED IR (the copy CallNodes matched during the mutation
+    // below are the same objects solved here).
+    int threads_cnt = ThreadsCount(f);
+    VidValueFlowResult flow = SolveVidValueFlow(f, layout, threads_cnt);
+    substituter.writebacks_ = flow.writebacks;
+    if (threads_cnt > 1 && flow.needs_merge_flag) {
+      substituter.merge_flag_id_ = AllocateMergeFlagIdStatic(f->body);
     }
 
     PrimFuncNode *fptr = f.CopyOnWrite();
@@ -270,9 +306,13 @@ private:
   int threads_cnt_ = 1;
   PrimExpr block_extents_[3] = {PrimExpr(), PrimExpr(), PrimExpr()};
 
-  VidDistributionPlan dist_;
+  VidStorageLayoutPlan layout_;
 
-  // The map of buffers that are actually halved (kSplit semantics). Built
+  // Layer-2 per-write-site writeback decisions, keyed by the
+  // un-mutated tl.ascend_copy CallNodes.
+  VidWritebackPlan writebacks_;
+
+  // The map of buffers that are actually halved (kRowSplit semantics). Built
   // from the plan as blocks are visited.
   std::unordered_map<Buffer, Buffer, ObjectPtrHash, ObjectPtrEqual>
       origin_to_new_buffer_;
@@ -291,29 +331,29 @@ private:
   // Plan queries.
   // ------------------------------------------------------------------
 
-  VidDistribution Semantics(const Buffer &buffer) const {
-    return dist_.Get(buffer->name);
+  VidStorageLayout Semantics(const Buffer &buffer) const {
+    return layout_.Get(buffer->name);
   }
 
   bool IsSplit(const Buffer &buffer) const {
-    return Semantics(buffer) == VidDistribution::kSplit;
+    return Semantics(buffer) == VidStorageLayout::kRowSplit;
   }
 
-  // Full-width semantics: replicated, full-local or partial-reduction all
-  // keep the buffer allocation at its original size.
+  // Full-width layouts: the allocation keeps its original size and GM
+  // accesses stay at offset 0. NOTE: this is a PHYSICAL fact only —
+  // whether the two vids hold identical data is a layer-2 value state.
   bool IsFullWidth(const Buffer &buffer) const {
-    VidDistribution sem = Semantics(buffer);
-    return sem == VidDistribution::kReplicated ||
-           sem == VidDistribution::kFullLocal ||
-           sem == VidDistribution::kPartialReduction;
+    VidStorageLayout sem = Semantics(buffer);
+    return sem == VidStorageLayout::kFullWidth ||
+           sem == VidStorageLayout::kFullLocal ||
+           sem == VidStorageLayout::kIndexDriven;
   }
 
-  // Idempotent stores: full-width buffers whose contents are identical on
-  // both vids. Partial-reduction stores go through the merge instead.
+  // Idempotent stores: full-width layouts whose contents are decided
+  // per-write-site by the layer-2 writeback plan (kReplicatedStore).
+  // Merge sites (kMergeAdd) expand into the cross-vid handshake.
   bool IsIdempotentStore(const Buffer &buffer) const {
-    VidDistribution sem = Semantics(buffer);
-    return sem == VidDistribution::kReplicated ||
-           sem == VidDistribution::kFullLocal;
+    return IsFullWidth(buffer);
   }
 
   // Scan the body for explicit set/wait cross flag calls and return a
@@ -321,7 +361,7 @@ private:
   // rotation). Combines CV's auto cross flags (allocated from 0 upward)
   // cannot conflict: the injection happens after this pass, reads the
   // same IR, and this function's explicit ids guide the reservation.
-  int AllocateMergeFlagId(const Stmt &body) const {
+  static int AllocateMergeFlagIdStatic(const Stmt &body) {
     class ExplicitFlagCollector : public StmtExprVisitor {
     public:
       std::set<int> used;
@@ -426,22 +466,6 @@ private:
         if (IsUbBuffer(buffer) && IsSplit(buffer)) {
           Buffer new_buffer = ModifyBufferShape(buffer);
           origin_to_new_buffer_[buffer] = new_buffer;
-        }
-      }
-    }
-
-    // Reserve the merge flag once a partial-reduction drain appears.
-    // The id is allocated dynamically (highest free in the 8-10 band,
-    // skipping ids used by explicit cross flags in this kernel) so that
-    // multiple merges share one id (idempotent barrier: each merge point
-    // sets and waits the same flag, which is safe because the barrier
-    // pairs are non-overlapping in program order).
-    if (merge_flag_id_ == -1) {
-      for (const Buffer &buffer : op->alloc_buffers) {
-        if (IsUbBuffer(buffer) &&
-            Semantics(buffer) == VidDistribution::kPartialReduction) {
-          merge_flag_id_ = AllocateMergeFlagId(op->body);
-          break;
         }
       }
     }
@@ -995,28 +1019,31 @@ private:
     return BufferStore(op->buffer, new_value, new_indices);
   }
 
-  // Evaluate statements: intercept GM drains of partial-reduction
-  // buffers and expand them into the cross-vid merge sequence
-  // (vid0 full store + barrier + vid1 atomic add).
+  // Evaluate statements: the layer-3 writeback sites. Every GM write
+  // of UB data was classified by the layer-2 value flow; the decision
+  // belongs to THIS copy call (not to the buffer name): merge sites
+  // expand into the cross-vid handshake (vid0 full store + barrier +
+  // vid1 atomic add), rejections stop the compilation with the
+  // site-specific diagnostic.
   Stmt VisitStmt_(const EvaluateNode *op) final {
-    if (threads_cnt_ == 2 && merge_flag_id_ >= 0 &&
-        op->value.as<CallNode>() != nullptr) {
+    if (threads_cnt_ == 2 && op->value.as<CallNode>() != nullptr) {
       const CallNode *call = op->value.as<CallNode>();
       const OpNode *call_op = call->op.as<OpNode>();
       if (call_op != nullptr && call_op->name == "tl.ascend_copy") {
-        const CallNode *src_region = call->args[0].as<CallNode>();
-        const CallNode *dst_region = call->args[1].as<CallNode>();
-        if (src_region != nullptr && dst_region != nullptr) {
-          BufferLoad src_load =
-              ExtractBufferLoadFromRegion(GetRef<Call>(src_region));
-          if (src_load.defined() && IsUbBuffer(src_load->buffer) &&
-              Semantics(src_load->buffer) ==
-                  VidDistribution::kPartialReduction) {
-            const auto *dst_node = dst_region->args[0].as<BufferLoadNode>();
-            if (dst_node != nullptr && dst_node->buffer.scope() == "global") {
-              return ExpandPartialReductionMerge(op, call);
+        auto wb = writebacks_.find(call);
+        if (wb != writebacks_.end()) {
+          const VidWritebackInfo &info = wb->second;
+          if (info.kind == VidWritebackKind::kMergeAdd) {
+            if (merge_flag_id_ < 0) {
+              merge_flag_id_ = AllocateMergeFlagIdStatic(GetRef<Stmt>(op));
             }
+            return ExpandPartialReductionMerge(op, call);
           }
+          if (info.kind == VidWritebackKind::kReject) {
+            LOG(FATAL) << info.reason;
+          }
+          // kSplitStore / kReplicatedStore: fall through to the
+          // layout-driven copy transform (ModifyCopy).
         }
       }
     }
