@@ -2818,21 +2818,20 @@ def bufferstore_partial_region(BS, K, threads):
 
 @pytest.mark.parametrize("threads", [1, 2])
 def test_vid_bufferstore_partial_region(threads):
-    """A partial-region direct store into a row-split buffer follows
-    the platform's per-vid semantics: the Substitute halves loops that
-    index a split buffer's first dim, so each vid writes the first
-    half-count elements of ITS OWN half (the same rule the legacy
-    T.Parallel elementwise kernels rely on). The write itself stays a
-    per-vid split store — sound, no merge involved."""
+    """P0-3: a partial-region direct store (`for i in range(4):
+    c[i] = 5.0` covering 4 of 32 elements) cannot prove whole-buffer
+    coverage, so the value state degrades to Unknown and the GM
+    write-back is rejected at threads=2. At threads=1 there is no
+    cross-vid hazard and the numeric result is the sequential one."""
     BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
+            tilelang.compile(bufferstore_partial_region(BS, K, threads), out_idx=[0], pass_configs=pass_configs, target="ascendc")
+        return
     func = tilelang.compile(bufferstore_partial_region(BS, K, threads), out_idx=[0], pass_configs=pass_configs, target="ascendc")
     out = func()
     torch.npu.synchronize()
-    if threads == 1:
-        ref = torch.cat([torch.full((4,), 5.0), torch.full((K - 4,), 2.0)])
-    else:
-        half = K // 2
-        ref = torch.cat([torch.full((2,), 5.0), torch.full((half - 2,), 2.0)] * 2)
+    ref = torch.cat([torch.full((4,), 5.0), torch.full((K - 4,), 2.0)])
     torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
 
 
@@ -2851,6 +2850,245 @@ def test_vid_pto_reduce_dim0(threads):
     out = func(a)
     torch.npu.synchronize()
     torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
+# ============================================================
+# 37) P0-1: branch joins with Uninitialized (round-7)
+# ============================================================
+
+
+def p01_one_arm_init(threads):
+    """One arm initializes, the other leaves R uninitialized: the join
+    must produce Unknown (reading R after the if is unsafe)."""
+
+    @T.prim_func
+    def main(SEL: T.Tensor((1, 8), "int32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            r_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
+            T.copy(SEL, sel_ub)
+            if sel_ub[0, 0] == 0:
+                T.tile.fill(r_ub, 3.0)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_p01_one_arm_init(threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
+            tilelang.compile(p01_one_arm_init(threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(p01_one_arm_init(threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    out = func(torch.zeros(1, 8, dtype=torch.int32).npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), torch.full((K,), 3.0), rtol=0, atol=0)
+
+
+def p01_both_arms_init(threads):
+    """Both arms initialize R to the SAME value: the join is
+    Replicated and the write-back is a plain store."""
+
+    @T.prim_func
+    def main(SEL: T.Tensor((1, 8), "int32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            r_ub = T.alloc_shared((K,), "float32")
+            sel_ub = T.alloc_shared((1, 8), "int32")
+            T.copy(SEL, sel_ub)
+            if sel_ub[0, 0] == 0:
+                T.tile.fill(r_ub, 3.0)
+            else:
+                T.tile.fill(r_ub, 3.0)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_p01_both_arms_init(threads):
+    BS, K = 64, 32
+    func = tilelang.compile(p01_both_arms_init(threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    out = func(torch.zeros(1, 8, dtype=torch.int32).npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), torch.full((K,), 3.0), rtol=0, atol=0)
+
+
+def p01_partial_then_fill(threads):
+    """Partial(Sum) from a reduce, then a full fill strongly rebuilds
+    Replicated: the second write-back must be a plain store."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.tile.fill(r_ub, 7.0)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_p01_partial_then_fill(threads):
+    BS, K = 64, 32
+    func = tilelang.compile(p01_partial_then_fill(threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), torch.full((K,), 7.0), rtol=0, atol=0)
+
+
+# ============================================================
+# 38) P0-2: uninitialized reads (round-7)
+# ============================================================
+
+
+def p02_uninit_to_gm(threads):
+    """A UB buffer that is never written is copied directly to GM:
+    reading uninitialized data is undefined at threads=2."""
+
+    @T.prim_func
+    def main(O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_p02_uninit_to_gm(threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
+            tilelang.compile(p02_uninit_to_gm(threads), out_idx=[0], pass_configs=pass_configs, target="ascendc")
+        return
+    # threads=1: no cross-vid hazard; the copy reads whatever is in
+    # the buffer (undefined but not a correctness violation for a
+    # single vid analysis).
+    tilelang.compile(p02_uninit_to_gm(threads), out_idx=[0], pass_configs=pass_configs, target="ascendc")
+
+
+# ============================================================
+# 39) P0-3: partial fill (round-7)
+# ============================================================
+
+
+def p03_partial_fill_region(threads):
+    """fill(r[0:4]) covers only 4 of 32 elements: the uncovered 28
+    remain Uninitialized, so the buffer state is Unknown and the GM
+    write-back is rejected at threads=2."""
+
+    @T.prim_func
+    def main(O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            r_ub = T.alloc_shared((K,), "float32")
+            T.tile.fill(r_ub[0:4], 3.0)
+            T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_p03_partial_fill_region(threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
+            tilelang.compile(p03_partial_fill_region(threads), out_idx=[0], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(p03_partial_fill_region(threads), out_idx=[0], pass_configs=pass_configs, target="ascendc")
+    out = func()
+    torch.npu.synchronize()
+    # The first 4 elements are 3.0; the rest is whatever was in the
+    # buffer (undefined). We only check the covered region.
+    assert out.cpu()[:4].tolist() == [3.0] * 4
+
+
+# ============================================================
+# 40) P0-6: mixed writeback in loop (round-7)
+# ============================================================
+
+
+def p06_mixed_writeback_loop(threads):
+    """Iteration 0 has r=Replicated (from fill), iteration 1 has
+    r=Partial (from reduce): the same static copy needs different
+    writeback kinds across iterations -> rejected."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.tile.fill(r_ub, 5.0)
+            for i in range(2):
+                if i == 1:
+                    T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+                T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_p06_mixed_writeback_loop(threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
+            tilelang.compile(p06_mixed_writeback_loop(threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(p06_mixed_writeback_loop(threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    out = func(a)
+    torch.npu.synchronize()
+    # threads=1: after the loop, r = A.sum(0) (the reduce in the last
+    # iteration overwrites the fill).
+    torch.testing.assert_close(out.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 41) P0-5: divergent if, full-width store race (round-7)
+# ============================================================
+
+
+def p05_divergent_fullwidth_race(threads):
+    """Divergent condition: vid0 writes 1.0 to the full O, vid1 writes
+    2.0 to the full O -> a replicated-store race. Rejected at
+    threads=2."""
+
+    @T.prim_func
+    def main(SEL: T.Tensor((8,), "int32"), O: T.Tensor((1, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            r_ub = T.alloc_shared((1, K), "float32")
+            sel_ub = T.alloc_shared((8,), "int32")
+            T.copy(SEL, sel_ub)
+            if sel_ub[0] == 0:
+                T.tile.fill(r_ub, 1.0)
+                T.copy(r_ub, O)
+            else:
+                T.tile.fill(r_ub, 2.0)
+                T.copy(r_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_p05_divergent_fullwidth_race(threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
+            tilelang.compile(p05_divergent_fullwidth_race(threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+        return
+    func = tilelang.compile(p05_divergent_fullwidth_race(threads), out_idx=[1], pass_configs=pass_configs, target="ascendc")
+    sel0 = torch.zeros(8, dtype=torch.int32).npu()
+    out = func(sel0)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), torch.full((1, K), 1.0), rtol=0, atol=0)
 
 
 if __name__ == "__main__":

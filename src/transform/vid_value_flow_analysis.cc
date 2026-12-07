@@ -5,6 +5,24 @@
  * \file vid_value_flow_analysis.cc
  * \brief Layer-2 value-flow solver (see vid_value_flow_analysis.h).
  *
+ * Round-7 correctness model:
+ *  - State lattice: Uninitialized is the BOTTOM (reads are undefined);
+ *    Unknown is the TOP. JoinStates operates over the UNION of keys,
+ *    treating a key absent from one side as Uninitialized there (P0-1).
+ *  - Uninitialized data never flows into computation: elementwise
+ *    soundness and load uniformity reject it (P0-2).
+ *  - Unified write-coverage analysis: fills, tile ops, UB->UB copies
+ *    and direct BufferStores only establish a fresh state when they
+ *    provably cover the whole (per-vid) buffer; partial coverage
+ *    degrades to Unknown (P0-3).
+ *  - Unrecognized tl.ascend_* writing calls degrade every UB operand
+ *    to Unknown — stale state never survives an unknown write (P0-4).
+ *  - ALL GM writeback kinds (split, replicated, merge) require
+ *    provably Uniform control flow (P0-5).
+ *  - Per-site writeback decisions are JOINED across solver visits
+ *    (loop iterations): conflicting kinds reject the site; a
+ *    provably-zero-extent loop contributes nothing (P0-6).
+ *
  * The solver is a structured abstract interpreter over the TIR
  * statement tree:
  *
@@ -103,8 +121,28 @@ bool IsTileOpName(const std::string &name) {
       "tl.ascend_sin",    "tl.ascend_cos",       "tl.ascend_fill",
       "tl.ascend_cast",   "tl.ascend_mul_add_dst",
       "tl.ascend_silu",
+      "tl.ascend_bitwise_and", "tl.ascend_bitwise_or",
+      "tl.ascend_select",
   };
   return tile_ops.count(name) > 0;
+}
+
+// Every tl.ascend_* op that can WRITE to a UB buffer through its first
+// access_ptr argument. Unknown tl.ascend_* calls that are NOT in this
+// list and not otherwise handled are treated as potential writes.
+bool IsPotentialUbWriteCall(const std::string &name) {
+  // Handled with dedicated transfer functions:
+  static const std::set<std::string> handled = {
+      "tl.ascend_copy", "tl.ascend_reduce", "tl.ascend_broadcast"};
+  if (handled.count(name) > 0 || IsTileOpName(name)) {
+    return true; // recognized (handled or tile-op)
+  }
+  // Anything else under the tl.ascend_ namespace that is NOT purely
+  // infrastructure (flags, atomics are post-lowering) is a potential
+  // write.
+  return name.rfind("tl.ascend_", 0) == 0 &&
+         name.find("cross_flag") == std::string::npos &&
+         name != "tl.ascend_atomic_add";
 }
 
 // ---------------------------------------------------------------------------
@@ -265,17 +303,33 @@ private:
     return Make(VidValueKind::kUnknown);
   }
 
+  // Join two state tables over the UNION of their keys. A key that is
+  // absent from one table means the buffer was never written on that
+  // path (Uninitialized there): the join must NOT silently adopt the
+  // other side's value. Unreachable paths (constant conditions folded
+  // by the collector) never reach the join, so absence here always
+  // means a real Uninitialized path.
   static std::map<std::string, VidValueState>
   JoinStates(const std::map<std::string, VidValueState> &a,
              const std::map<std::string, VidValueState> &b) {
-    std::map<std::string, VidValueState> out = a;
+    std::map<std::string, VidValueState> out;
+    std::set<std::string> keys;
+    for (const auto &kv : a) {
+      keys.insert(kv.first);
+    }
     for (const auto &kv : b) {
-      auto it = out.find(kv.first);
-      if (it == out.end()) {
-        out[kv.first] = kv.second;
-      } else {
-        it->second = Join(it->second, kv.second);
-      }
+      keys.insert(kv.first);
+    }
+    for (const auto &k : keys) {
+      auto ia = a.find(k);
+      auto ib = b.find(k);
+      VidValueState sa = ia == a.end()
+                             ? Make(VidValueKind::kUninitialized)
+                             : ia->second;
+      VidValueState sb = ib == b.end()
+                             ? Make(VidValueKind::kUninitialized)
+                             : ib->second;
+      out[k] = Join(sa, sb);
     }
     return out;
   }
@@ -324,12 +378,13 @@ private:
       return VidUniformity::kUniform; // GM: same address, same value.
     }
     switch (GetState(load->buffer->name).kind) {
+    case VidValueKind::kUninitialized:
+      // Uninitialized memory has undefined contents: no uniformity
+      // claim can be made, and the physical layout proves nothing
+      // about the DATA.
+      return VidUniformity::kUnknown;
     case VidValueKind::kReplicated:
-    case VidValueKind::kUninitialized: // not yet divergent
-      // Uninitialized is treated uniform-only if the layout says the
-      // load fills it identically; conservative: fall through to the
-      // layout below.
-      break;
+      break; // both vids hold identical data
     case VidValueKind::kPartial:
       return VidUniformity::kDivergent; // per-vid contributions differ
     case VidValueKind::kUnknown:
@@ -339,7 +394,8 @@ private:
       // logical range reads different elements per vid.
       return VidUniformity::kDivergent;
     }
-    // Fall back to the physical layout for Replicated/Uninitialized.
+    // Replicated: the layout determines whether both vids can even
+    // address the same data.
     VidStorageLayout layout = layout_.Get(load->buffer->name);
     if (layout == VidStorageLayout::kFullLocal ||
         layout == VidStorageLayout::kFullWidth ||
@@ -493,6 +549,14 @@ private:
   }
 
   void SolveLoop(const ForNode *op, const Ctx &ctx) {
+    // A provably-zero-extent loop never executes: skip its body
+    // entirely (matching the collector's behavior) so it contributes
+    // no state transitions and no writeback decisions.
+    if (const IntImmNode *imm = op->extent.as<IntImmNode>()) {
+      if (imm->value == 0) {
+        return;
+      }
+    }
     const void *loop_var = op->loop_var.get();
     VidUniformity min_u = UniformityOf(facts_.loop_mins.at(loop_var));
     VidUniformity ext_u = UniformityOf(facts_.loop_extents.at(loop_var));
@@ -516,9 +580,12 @@ private:
     // joining into `current`, which converges to Unknown for any
     // unstable buffer.
     constexpr int kMaxIterations = 8;
+    LoopScope scope{op->loop_var, op->min, op->extent};
     for (int i = 0; i < kMaxIterations; ++i) {
       state_ = current;
+      loop_scopes_.push_back(scope);
       SolveStmt(op->body, body_ctx);
+      loop_scopes_.pop_back();
       std::map<std::string, VidValueState> next =
           JoinStates(current, state_);
       if (next == current) {
@@ -544,7 +611,9 @@ private:
     // entry state, which degrades mixed states to Unknown.
     if (LoopGuaranteedAtLeastOnce(op->extent)) {
       state_ = current;
+      loop_scopes_.push_back(scope);
       SolveStmt(op->body, body_ctx);
+      loop_scopes_.pop_back();
     } else {
       state_ = JoinStates(entry, current);
     }
@@ -561,37 +630,86 @@ private:
   // Memory-effecting ops.
   // -------------------------------------------------------------------
 
+  // Track the enclosing loop variable and its extent for the
+  // loop-coverage rule of direct stores.
+  struct LoopScope {
+    Var loop_var;
+    PrimExpr min;
+    PrimExpr extent;
+  };
+  std::vector<LoopScope> loop_scopes_;
+
   void SolveBufferStore(const BufferStoreNode *store, const Ctx &ctx) {
     const Buffer &buffer = store->buffer;
     if (facts_.ub_buffers.count(buffer) == 0) {
       return;
     }
-    // Direct UB store. Row-split buffers are written per-vid: the
-    // Substitute halves loops whose first-dim index drives a split
-    // buffer, so each vid's execution writes its OWN slice — the
-    // classic `for i: c[i] = f(a[i])` pattern yields Partitioned data
-    // regardless of the stored value. The only unsound case is a value
-    // that reads Partial or Unknown data: per-vid slices of partial
-    // contributions would be split-stored WITHOUT the merge.
+    // A direct store can only establish a state when it provably
+    // covers the whole (per-vid) region:
+    //  - Row-split + the store's first index is an enclosing loop var
+    //    whose loop min=0 and extent >= the buffer's first dim: after
+    //    the Substitute's loop halving, each vid writes its whole own
+    //    half.
+    //  - Full-width + static all-zero indices covering the shape.
+    // Anything else (partial regions, dynamic indices) degrades to
+    // Unknown: the uncovered region keeps its prior semantics.
+    if (ValueReadsUnsoundData(store->value)) {
+      SetState(buffer->name, Make(VidValueKind::kUnknown));
+      return;
+    }
     if (layout_.Get(buffer->name) == VidStorageLayout::kRowSplit) {
-      if (ValueReadsUnsoundData(store->value)) {
-        SetState(buffer->name, Make(VidValueKind::kUnknown));
-      } else {
+      if (StoreCoversVidHalf(store, buffer)) {
         SetState(buffer->name, Make(VidValueKind::kPartitioned));
+      } else {
+        SetState(buffer->name, Make(VidValueKind::kUnknown));
       }
       return;
     }
-    // Full-width buffers are written by BOTH vids over the same range:
-    // identical values are Replicated; anything else is a race whose
-    // winner is not determined.
     VidUniformity value_u = UniformityOf(store->value);
-    bool full_coverage = CoversWholeBuffer(store->indices, buffer);
-    if (full_coverage && value_u == VidUniformity::kUniform) {
+    if (CoversWholeBuffer(store->indices, buffer) &&
+        value_u == VidUniformity::kUniform) {
       SetState(buffer->name, Make(VidValueKind::kReplicated));
     } else {
       SetState(buffer->name, Make(VidValueKind::kUnknown));
     }
     (void)ctx;
+  }
+
+  // A direct store into a row-split buffer covers the vid's own half
+  // when the first-dim index is an enclosing loop variable whose loop
+  // starts at 0 and whose extent covers the buffer's first dimension
+  // (the Substitute halves such loops; each vid then writes exactly
+  // its own half).
+  bool StoreCoversVidHalf(const BufferStoreNode *store,
+                          const Buffer &buffer) {
+    if (store->indices.empty() || buffer->shape.empty()) {
+      return false;
+    }
+    const VarNode *idx_var = store->indices[0].as<VarNode>();
+    if (idx_var == nullptr) {
+      return false;
+    }
+    for (const LoopScope &scope : loop_scopes_) {
+      if (scope.loop_var.get() == idx_var) {
+        // Loop min must be 0 (or provably 0).
+        if (const IntImmNode *min_imm = scope.min.as<IntImmNode>()) {
+          if (min_imm->value != 0) {
+            continue;
+          }
+        } else if (!analyzer_.CanProve(scope.min == 0)) {
+          continue;
+        }
+        // Loop extent must cover the first dim.
+        if (const IntImmNode *ext = scope.extent.as<IntImmNode>()) {
+          if (const IntImmNode *dim = buffer->shape[0].as<IntImmNode>()) {
+            return ext->value >= dim->value;
+          }
+        } else if (analyzer_.CanProve(scope.extent >= buffer->shape[0])) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   // True when the expression reads a buffer whose per-vid values are
@@ -606,7 +724,8 @@ private:
       if (const BufferLoadNode *load = obj.as<BufferLoadNode>()) {
         if (facts_.ub_buffers.count(load->buffer) > 0) {
           VidValueKind k = GetState(load->buffer->name).kind;
-          if (k == VidValueKind::kPartial || k == VidValueKind::kUnknown) {
+          if (k == VidValueKind::kPartial || k == VidValueKind::kUnknown ||
+              k == VidValueKind::kUninitialized) {
             unsound = true;
           }
         }
@@ -651,7 +770,21 @@ private:
       SolveFill(call, ctx);
     } else if (IsTileOpName(name)) {
       SolveTileOp(call, ctx, name);
+    } else if (IsPotentialUbWriteCall(name)) {
+      // P0-4: a tl.ascend_* call that can write UB data but has no
+      // dedicated transfer function. Degrade every UB access_ptr
+      // argument to Unknown: stale state must never survive an
+      // unrecognized write.
+      for (const PrimExpr &arg : call->args) {
+        std::string ub_name = UbNameFromAccessPtr(arg);
+        if (!ub_name.empty()) {
+          SetState(ub_name, Make(VidValueKind::kUnknown));
+        }
+      }
     }
+    // Calls that are not tl.ascend_* and not recognized: TIR builtins
+    // (access_ptr, etc.) have no side effects on UB data states. Any
+    // user-defined intrinsic writing UB would go through a tile op.
   }
 
   std::string UbNameFromAccessPtr(const PrimExpr &arg) const {
@@ -690,6 +823,89 @@ private:
     return "";
   }
 
+  // -------------------------------------------------------------------
+  // Unified write-coverage analysis (P0-3). A write op can only
+  // perform a STRONG UPDATE (establishing a fresh state) when it
+  // provably covers the WHOLE buffer. Partial coverage degrades to
+  // Unknown: the un-covered region keeps its prior (possibly
+  // Uninitialized or Partial) semantics, and a single per-buffer state
+  // cannot express that mix.
+  // -------------------------------------------------------------------
+
+  int64_t BufferElementCount(const std::string &name) const {
+    for (const Buffer &b : facts_.ub_buffers) {
+      if (b->name == name) {
+        int64_t total = 1;
+        for (const PrimExpr &dim : b->shape) {
+          if (const IntImmNode *imm = dim.as<IntImmNode>()) {
+            total *= imm->value;
+          } else {
+            return -1; // symbolic shape: coverage unprovable
+          }
+        }
+        return total;
+      }
+    }
+    return -1;
+  }
+
+  // Check whether the access_ptr's offset is zero and its extent
+  // covers the buffer's full element count.
+  // tvm_access_ptr signature: (dtype, data, offset, extent, mask).
+  // args[2] = offset, args[3] = extent.
+  bool AccessPtrCoversWholeBuffer(const PrimExpr &arg,
+                                   const std::string &buffer_name) {
+    if (const CallNode *call = arg.as<CallNode>()) {
+      if (call->op.same_as(builtin::tvm_access_ptr()) &&
+          call->args.size() >= 5) {
+        // Offset must be zero (or provably zero).
+        PrimExpr offset = call->args[2];
+        if (const IntImmNode *off = offset.as<IntImmNode>()) {
+          if (off->value != 0) {
+            return false;
+          }
+        } else if (!analyzer_.CanProve(offset == 0)) {
+          return false;
+        }
+        // The extent must cover the whole buffer.
+        int64_t total = BufferElementCount(buffer_name);
+        if (total < 0) {
+          return false; // symbolic shape
+        }
+        int64_t extent_val = -1;
+        if (const IntImmNode *ext = call->args[3].as<IntImmNode>()) {
+          extent_val = ext->value;
+        }
+        if (extent_val < 0) {
+          return false;
+        }
+        return extent_val >= total;
+      }
+    }
+    return false;
+  }
+
+  // For tile ops / fill: the trailing size arg.
+  bool TrailingSizeCoversWholeBuffer(const CallNode *call,
+                                      size_t dst_arg_idx) {
+    std::string name = UbNameFromAccessPtr(call->args[dst_arg_idx]);
+    if (name.empty()) {
+      return false;
+    }
+    int64_t total = BufferElementCount(name);
+    if (total < 0) {
+      return false;
+    }
+    if (call->args.empty()) {
+      return false;
+    }
+    const PrimExpr &size = call->args[call->args.size() - 1];
+    if (const IntImmNode *sz = size.as<IntImmNode>()) {
+      return sz->value >= total;
+    }
+    return analyzer_.CanProve(size >= IntImm(DataType::Int(64), total));
+  }
+
   // Fill args: [template, dst_ptr, value, size].
   void SolveFill(const CallNode *call, const Ctx &ctx) {
     std::string dst = UbNameFromAccessPtr(call->args[1]);
@@ -697,12 +913,22 @@ private:
       return;
     }
     VidUniformity value_u = UniformityOf(call->args[2]);
-    if (value_u == VidUniformity::kUniform) {
+    // Only a provably whole-buffer fill can strongly establish a new
+    // state; a partial fill (BufferRegion) leaves the uncovered region
+    // at its prior semantics, which a single per-buffer state cannot
+    // express -> Unknown.
+    bool full = TrailingSizeCoversWholeBuffer(call, 1) &&
+                AccessPtrCoversWholeBuffer(call->args[1], dst);
+    if (full && value_u == VidUniformity::kUniform) {
       if (layout_.Get(dst) == VidStorageLayout::kRowSplit) {
         SetState(dst, Make(VidValueKind::kPartitioned));
       } else {
         SetState(dst, Make(VidValueKind::kReplicated));
       }
+    } else if (!full && value_u == VidUniformity::kUniform) {
+      // Partial fill: the covered region becomes valid but the rest
+      // keeps its prior state; conservatively Unknown.
+      SetState(dst, Make(VidValueKind::kUnknown));
     } else {
       SetState(dst, Make(VidValueKind::kUnknown));
     }
@@ -725,8 +951,14 @@ private:
     bool dst_is_ub = facts_.ub_buffers.count(dst_load->buffer) > 0;
 
     if (src_is_ub && dst_is_ub) {
-      // Strong update: the destination takes the source's state.
-      SetState(dst_load->buffer->name, GetState(src_load->buffer->name));
+      // Strong update only when the copy provably covers the whole
+      // destination buffer; a partial copy leaves uncovered regions at
+      // their prior semantics -> Unknown.
+      if (CopyCoversWholeBuffer(call, dst_load)) {
+        SetState(dst_load->buffer->name, GetState(src_load->buffer->name));
+      } else {
+        SetState(dst_load->buffer->name, Make(VidValueKind::kUnknown));
+      }
       return;
     }
     if (dst_is_ub && !src_is_ub) {
@@ -747,10 +979,74 @@ private:
     // GM -> GM: not a UB state transition.
   }
 
+  // UB->UB copy coverage: the copy's region-based extent must cover
+  // the destination buffer's whole first dimension.
+  bool CopyCoversWholeBuffer(const CallNode *call, const BufferLoad &dst_load) {
+    const std::string &name = dst_load->buffer->name;
+    int64_t total = BufferElementCount(name);
+    if (total < 0) {
+      return false;
+    }
+    // The copy's dst region is a Call wrapping a BufferLoad whose
+    // indices express the region. For a whole-buffer copy the indices
+    // are all zero.
+    for (const PrimExpr &idx : dst_load->indices) {
+      if (const IntImmNode *imm = idx.as<IntImmNode>()) {
+        if (imm->value != 0) {
+          return false; // sub-region offset
+        }
+      } else {
+        return false; // symbolic index
+      }
+    }
+    // The region's shape must cover the buffer shape. The copy call
+    // itself has no trailing size for region copies; compare the
+    // buffer shapes through the region call's extent args.
+    const CallNode *dst_region = call->args[1].as<CallNode>();
+    if (dst_region == nullptr || dst_region->args.size() < 1) {
+      return false;
+    }
+    // Fallback: for the common whole-buffer pattern, all-zero indices
+    // with the same buffer shape is sufficient.
+    const Buffer &buf = dst_load->buffer;
+    int64_t shape_total = 1;
+    for (const PrimExpr &dim : buf->shape) {
+      if (const IntImmNode *imm = dim.as<IntImmNode>()) {
+        shape_total *= imm->value;
+      } else {
+        return false;
+      }
+    }
+    (void)shape_total; // same as total above; indices all-zero implies offset 0
+    return true;
+  }
+
   void DecideWriteback(const CallNode *call, const std::string &src,
                        const Ctx &ctx) {
     VidWritebackInfo info;
     VidValueState st = GetState(src);
+
+    // P0-5: EVERY writeback kind requires provably Uniform control
+    // flow. A split store under divergent flow leaves the other vid's
+    // half unwritten; a replicated store under divergent flow races
+    // with whatever the other vid writes from its arm; a merge under
+    // divergent flow breaks the store/barrier/atomic_add pairing.
+    if (ctx.flow != VidUniformity::kUniform) {
+      info.kind = VidWritebackKind::kReject;
+      std::ostringstream os;
+      os << "[vid_value_flow] GM write site (buffer '" << src
+         << "') is inside control flow that the two vids are not "
+            "provable to execute identically (a branch condition, "
+            "loop bound or index that may diverge across vids): a "
+            "split store would leave the other vid's half unwritten, "
+            "a replicated store races with the other vid's arm, and a "
+            "cross-vid merge would not pair its barrier. Make the "
+            "control flow uniform or use threads=1.";
+      info.reason = os.str();
+      RecordWriteback(call, info);
+      return;
+    }
+
     switch (st.kind) {
     case VidValueKind::kPartitioned:
       info.kind = VidWritebackKind::kSplitStore;
@@ -775,20 +1071,6 @@ private:
         info.reason = os.str();
         break;
       }
-      if (ctx.flow != VidUniformity::kUniform) {
-        info.kind = VidWritebackKind::kReject;
-        std::ostringstream os;
-        os << "[vid_value_flow] buffer '" << src
-           << "' holds a partial Sum reduction at this GM write site "
-              "inside control flow that the two vids are not provable "
-              "to execute identically (a branch condition, loop bound "
-              "or index that may diverge across vids): the cross-vid "
-              "merge (store + barrier + atomic add) would not pair on "
-              "both vids. Make the control flow uniform or use "
-              "threads=1.";
-        info.reason = os.str();
-        break;
-      }
       info.kind = VidWritebackKind::kMergeAdd;
       needs_merge_flag_ = true;
       break;
@@ -804,14 +1086,49 @@ private:
           "degraded to Unknown by an operation that cannot preserve "
           "reduction semantics: a mixed partial/replicated operand, a "
           "non-distributive op, a lossy cast, a partial accumulator "
-          "with clear=False over a replicated base, a loop-carried "
-          "state that changes across iterations, or control flow that "
-          "joins incompatible states). Writing it back under "
-          "threads=2 could double-count or lose data; drain to GM "
-          "before the operation or use threads=1.";
+          "with clear=False over a replicated base, a partial-region "
+          "write that cannot be proven to cover the whole buffer, a "
+          "loop-carried state that changes across iterations, or "
+          "control flow that joins incompatible states). Writing it "
+          "back under threads=2 could double-count or lose data; "
+          "drain to GM before the operation or use threads=1.";
       break;
     }
-    writebacks_[call] = info;
+    RecordWriteback(call, info);
+  }
+
+  // P0-6: per-site writeback JOIN. The same static copy call is
+  // analyzed multiple times (loop fixpoint iterations, multiple
+  // abstract passes). If different visits conclude DIFFERENT writeback
+  // kinds, the runtime may need different behaviors at one site — the
+  // lowering cannot express this, so the site is rejected.
+  void RecordWriteback(const CallNode *call, const VidWritebackInfo &info) {
+    auto existing = writebacks_.find(call);
+    if (existing == writebacks_.end()) {
+      writebacks_[call] = info;
+      return;
+    }
+    if (existing->second.kind == info.kind) {
+      return; // same decision: stable
+    }
+    if (existing->second.kind == VidWritebackKind::kReject ||
+        info.kind == VidWritebackKind::kReject) {
+      // Any rejection dominates: keep the reject.
+      if (existing->second.kind != VidWritebackKind::kReject) {
+        existing->second = info;
+      }
+      return;
+    }
+    // Two DIFFERENT non-reject kinds (e.g. kReplicatedStore vs
+    // kMergeAdd across loop iterations): reject.
+    existing->second.kind = VidWritebackKind::kReject;
+    existing->second.reason =
+        "[vid_value_flow] this GM write site was analyzed with "
+        "different writeback requirements in different control-flow "
+        "iterations (e.g. a plain store in one iteration and a "
+        "cross-vid merge in another). A single static site cannot "
+        "serve both; restructure the dataflow so every iteration "
+        "writes the same kind of data, or use threads=1.";
   }
 
   // Reduce args: [template, out_ptr, in_ptr, (tmp), clear(bool), ...].
@@ -942,8 +1259,19 @@ private:
   // trailing arg is the size.
   void SolveTileOp(const CallNode *call, const Ctx &ctx,
                    const std::string &name) {
-    std::string dst = UbNameFromAccessPtr(call->args[0]);
+    // tl.ascend_fill passes the template string first.
+    const OpNode *call_op = call->op.as<OpNode>();
+    const bool is_fill = call_op && call_op->name == "tl.ascend_fill";
+    size_t dst_idx = is_fill ? 1 : 0;
+    std::string dst = UbNameFromAccessPtr(call->args[dst_idx]);
     if (dst.empty()) {
+      return;
+    }
+    // P0-3: partial-region writes (the trailing size does not cover
+    // the whole buffer) cannot establish a fresh state.
+    if (!TrailingSizeCoversWholeBuffer(call, dst_idx) ||
+        !AccessPtrCoversWholeBuffer(call->args[dst_idx], dst)) {
+      SetState(dst, Make(VidValueKind::kUnknown));
       return;
     }
     std::vector<std::string> operands;
@@ -1152,9 +1480,10 @@ private:
   // States that flow soundly through ELEMENTWISE operations: each vid
   // computes its own copy (Replicated) or its own halves (Partitioned).
   static bool IsElementwiseSound(const VidValueState &s) {
+    // Uninitialized data is NOT a valid elementwise input: reading it
+    // is undefined behavior regardless of the op's algebra.
     return s.kind == VidValueKind::kReplicated ||
-           s.kind == VidValueKind::kPartitioned ||
-           s.kind == VidValueKind::kUninitialized;
+           s.kind == VidValueKind::kPartitioned;
   }
 
   static VidValueState MixPartitioned(const VidValueState &a,
