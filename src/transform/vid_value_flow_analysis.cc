@@ -680,36 +680,54 @@ private:
   // starts at 0 and whose extent covers the buffer's first dimension
   // (the Substitute halves such loops; each vid then writes exactly
   // its own half).
+  // P0-3: multi-dimensional coverage. EVERY dimension must be covered
+  // by a loop variable with a provably covering loop, or be size 1.
   bool StoreCoversVidHalf(const BufferStoreNode *store,
                           const Buffer &buffer) {
     if (store->indices.empty() || buffer->shape.empty()) {
       return false;
     }
-    const VarNode *idx_var = store->indices[0].as<VarNode>();
-    if (idx_var == nullptr) {
+    if (store->indices.size() != buffer->shape.size()) {
       return false;
     }
-    for (const LoopScope &scope : loop_scopes_) {
-      if (scope.loop_var.get() == idx_var) {
-        // Loop min must be 0 (or provably 0).
-        if (const IntImmNode *min_imm = scope.min.as<IntImmNode>()) {
-          if (min_imm->value != 0) {
+    for (size_t d = 0; d < store->indices.size(); ++d) {
+      const IntImmNode *dim_imm = buffer->shape[d].as<IntImmNode>();
+      if (dim_imm == nullptr) {
+        return false;
+      }
+      if (dim_imm->value == 1) {
+        continue;
+      }
+      const VarNode *idx_var = store->indices[d].as<VarNode>();
+      if (idx_var == nullptr) {
+        return false;
+      }
+      bool covered = false;
+      for (const LoopScope &scope : loop_scopes_) {
+        if (scope.loop_var.get() == idx_var) {
+          if (const IntImmNode *min_imm = scope.min.as<IntImmNode>()) {
+            if (min_imm->value != 0) {
+              continue;
+            }
+          } else if (!analyzer_.CanProve(scope.min == 0)) {
             continue;
           }
-        } else if (!analyzer_.CanProve(scope.min == 0)) {
-          continue;
-        }
-        // Loop extent must cover the first dim.
-        if (const IntImmNode *ext = scope.extent.as<IntImmNode>()) {
-          if (const IntImmNode *dim = buffer->shape[0].as<IntImmNode>()) {
-            return ext->value >= dim->value;
+          if (const IntImmNode *ext = scope.extent.as<IntImmNode>()) {
+            if (ext->value >= dim_imm->value) {
+              covered = true;
+              break;
+            }
+          } else if (analyzer_.CanProve(scope.extent >= buffer->shape[d])) {
+            covered = true;
+            break;
           }
-        } else if (analyzer_.CanProve(scope.extent >= buffer->shape[0])) {
-          return true;
         }
       }
+      if (!covered) {
+        return false;
+      }
     }
-    return false;
+    return true;
   }
 
   // True when the expression reads a buffer whose per-vid values are
@@ -951,10 +969,9 @@ private:
     bool dst_is_ub = facts_.ub_buffers.count(dst_load->buffer) > 0;
 
     if (src_is_ub && dst_is_ub) {
-      // Strong update only when the copy provably covers the whole
-      // destination buffer; a partial copy leaves uncovered regions at
-      // their prior semantics -> Unknown.
-      if (CopyCoversWholeBuffer(call, dst_load)) {
+      // P0-1: strong update only when the copy provably covers the
+      // whole destination buffer.
+      if (CopyCoversWholeBuffer(call, src_load, dst_load)) {
         SetState(dst_load->buffer->name, GetState(src_load->buffer->name));
       } else {
         SetState(dst_load->buffer->name, Make(VidValueKind::kUnknown));
@@ -962,7 +979,13 @@ private:
       return;
     }
     if (dst_is_ub && !src_is_ub) {
-      // GM -> UB load: the layout decides the physical halves.
+      // P0-2: GM -> UB load. Only a provably full copy can establish
+      // the layout-based state; a partial load leaves the rest
+      // Uninitialized.
+      if (!CopyCoversWholeBuffer(call, src_load, dst_load)) {
+        SetState(dst_load->buffer->name, Make(VidValueKind::kUnknown));
+        return;
+      }
       VidStorageLayout layout = layout_.Get(dst_load->buffer->name);
       if (layout == VidStorageLayout::kRowSplit) {
         SetState(dst_load->buffer->name, Make(VidValueKind::kPartitioned));
@@ -979,46 +1002,40 @@ private:
     // GM -> GM: not a UB state transition.
   }
 
-  // UB->UB copy coverage: the copy's region-based extent must cover
-  // the destination buffer's whole first dimension.
-  bool CopyCoversWholeBuffer(const CallNode *call, const BufferLoad &dst_load) {
-    const std::string &name = dst_load->buffer->name;
-    int64_t total = BufferElementCount(name);
-    if (total < 0) {
-      return false;
-    }
-    // The copy's dst region is a Call wrapping a BufferLoad whose
-    // indices express the region. For a whole-buffer copy the indices
-    // are all zero.
+  // P0-1: the copy must provably transfer enough elements to cover
+  // the WHOLE destination buffer. A [4] source cannot cover a [32] dst.
+  bool CopyCoversWholeBuffer(const CallNode *call,
+                             const BufferLoad &src_load,
+                             const BufferLoad &dst_load) {
+    (void)call;
     for (const PrimExpr &idx : dst_load->indices) {
       if (const IntImmNode *imm = idx.as<IntImmNode>()) {
         if (imm->value != 0) {
-          return false; // sub-region offset
+          return false;
         }
-      } else {
-        return false; // symbolic index
-      }
-    }
-    // The region's shape must cover the buffer shape. The copy call
-    // itself has no trailing size for region copies; compare the
-    // buffer shapes through the region call's extent args.
-    const CallNode *dst_region = call->args[1].as<CallNode>();
-    if (dst_region == nullptr || dst_region->args.size() < 1) {
-      return false;
-    }
-    // Fallback: for the common whole-buffer pattern, all-zero indices
-    // with the same buffer shape is sufficient.
-    const Buffer &buf = dst_load->buffer;
-    int64_t shape_total = 1;
-    for (const PrimExpr &dim : buf->shape) {
-      if (const IntImmNode *imm = dim.as<IntImmNode>()) {
-        shape_total *= imm->value;
       } else {
         return false;
       }
     }
-    (void)shape_total; // same as total above; indices all-zero implies offset 0
-    return true;
+    int64_t dst_total = BufferElementCount(dst_load->buffer->name);
+    if (dst_total < 0) {
+      return false;
+    }
+    int64_t src_total = -1;
+    if (facts_.ub_buffers.count(src_load->buffer) > 0) {
+      src_total = BufferElementCount(src_load->buffer->name);
+    } else {
+      src_total = 1;
+      for (const PrimExpr &dim : src_load->buffer->shape) {
+        if (const IntImmNode *imm = dim.as<IntImmNode>()) {
+          src_total *= imm->value;
+        } else {
+          src_total = -1;
+          break;
+        }
+      }
+    }
+    return src_total >= 0 && src_total >= dst_total;
   }
 
   void DecideWriteback(const CallNode *call, const std::string &src,
