@@ -1,0 +1,9 @@
+SMOKE(2,256,2,32,64): PASS :: w:ratio=1.0000,max_abs=1.250e-01 u:ratio=1.0000,max_abs=6.250e-02 kg:ratio=1.0000,max_abs=0.000e+00
+SMOKE(1,8192,64,128,128): PASS :: w:ratio=1.0000,max_abs=5.000e-01 u:ratio=1.0000,max_abs=1.250e-01 kg:ratio=1.0000,max_abs=2.500e-01
+SMOKE(2,256,2,32,64): PASS :: w:ratio=1.0000,max_abs=6.250e-02 u:ratio=1.0000,max_abs=6.250e-02 kg:ratio=1.0000,max_abs=0.000e+00
+SMOKE(1,8192,64,128,128): PASS :: w:ratio=1.0000,max_abs=2.500e-01 u:ratio=1.0000,max_abs=1.250e-01 kg:ratio=1.0000,max_abs=2.500e-01
+SMOKE_FAIL(2,256,2,32,64): TVMError: Traceback (most recent call last):
+BENCH baseline(hi/lo,pipe_u): mean=4770.1us times=[5287.4, 4719.0, 4717.7, 4707.0, 4697.6, 4710.4, 4720.3, 4707.5, 4715.4, 4718.7]
+BENCH wy_fast_fp32ge_u: mean=4891.6us times=[5473.0, 4828.6, 4832.6, 4834.8, 4824.5, 4821.4, 4822.3, 4817.2, 4831.9, 4829.5] delta=+2.55%
+BENCH wy_fast_fp32ge_k: mean=4963.1us times=[5411.4, 4927.0, 4923.3, 4916.6, 4909.3, 4906.4, 4916.1, 4906.6, 4911.9, 4902.5] delta=+4.05%
+BENCH wy_fast_fp32ge_e3: skipped (smoke failed)

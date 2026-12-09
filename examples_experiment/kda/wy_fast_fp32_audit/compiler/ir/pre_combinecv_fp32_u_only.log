@@ -1,0 +1,2 @@
+TIR_WRITTEN /mnt/workspace/tilelang-ascend/examples_experiment/dsa_sparse_finetune/fp32_audit_artifacts/ir/pre_combinecv_fp32_u_only.tir
+[W1209 20:59:59.306581139 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())

@@ -1,0 +1,2 @@
+SHAPE (2, 256, 2, 32, 64) ok= [True, True, True] ratio= [1.0, 1.0, 1.0] max_abs= [0.0625, 0.0625, 0.0]
+SHAPE (1, 8192, 64, 128, 128) ok= [True, True, True] ratio= [1.0, 1.0, 1.0] max_abs= [0.25, 0.25, 0.25]

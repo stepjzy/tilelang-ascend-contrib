@@ -1,0 +1,11 @@
+[W1209 15:46:58.426826557 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+[W1209 15:47:03.410043205 NPUCachingAllocator.cpp:198] Warning: The current CANN and Soc Version require processing for 32 padding size, with memory allocation. (function operator())
+==== PROBE wy_fast_fp32ge_u shape=(2,256,2,32,64) ====
+RESULT wy_fast_fp32ge_u: PASS :: w:ratio=1.0000,max_abs=1.250e-01 u:ratio=1.0000,max_abs=6.250e-02 kg:ratio=1.0000,max_abs=0.000e+00
+==== PROBE wy_fast_fp32ge_k shape=(2,256,2,32,64) ====
+RESULT wy_fast_fp32ge_k: PASS :: w:ratio=1.0000,max_abs=6.250e-02 u:ratio=1.0000,max_abs=6.250e-02 kg:ratio=1.0000,max_abs=0.000e+00
+==== PROBE wy_fast_fp32ge_u shape=(1,8192,64,128,128) ====
+RESULT wy_fast_fp32ge_u: PASS :: w:ratio=1.0000,max_abs=5.000e-01 u:ratio=1.0000,max_abs=1.250e-01 kg:ratio=1.0000,max_abs=2.500e-01
+==== PROBE wy_fast_fp32ge_k shape=(1,8192,64,128,128) ====
+RESULT wy_fast_fp32ge_k: PASS :: w:ratio=1.0000,max_abs=2.500e-01 u:ratio=1.0000,max_abs=1.250e-01 kg:ratio=1.0000,max_abs=2.500e-01
+SUMMARY: u-fp32(small=True,bench=True) k-fp32(small=True,bench=True)

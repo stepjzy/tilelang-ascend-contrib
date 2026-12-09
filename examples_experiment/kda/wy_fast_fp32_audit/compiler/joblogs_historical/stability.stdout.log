@@ -1,0 +1,8 @@
+=== cv_sync=True (expect identical mismatch 3x) ===
+[wy_fast_fp32ge round0] exit=0 :: COMPILE_OR_RUN_FAIL TVMError :: TVMError: Mismatch in sync points between cube and vec for workspace workspace_4: cube has 1, vec has 2
+[wy_fast_fp32ge round1] exit=0 :: COMPILE_OR_RUN_FAIL TVMError :: TVMError: Mismatch in sync points between cube and vec for workspace workspace_4: cube has 1, vec has 2
+[wy_fast_fp32ge round2] exit=0 :: COMPILE_OR_RUN_FAIL TVMError :: TVMError: Mismatch in sync points between cube and vec for workspace workspace_4: cube has 1, vec has 2
+=== cv_sync=False (compile + precision probe 3x) ===
+[wy_fast_fp32ge_nocvsync round0] exit=0 :: COMPILE_OK PRECISION_FAIL ratio=0.0000 ratio=0.0001 ratio=1.0000
+[wy_fast_fp32ge_nocvsync round1] exit=0 :: COMPILE_OK PRECISION_FAIL ratio=0.0000 ratio=0.0001 ratio=1.0000
+[wy_fast_fp32ge_nocvsync round2] exit=0 :: COMPILE_OK PRECISION_FAIL ratio=0.0000 ratio=0.0001 ratio=1.0000

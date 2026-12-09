@@ -1,0 +1,285 @@
+--- baseline_bf16_hilo.py	2026-12-09 21:12:39.970295124 +0800
++++ fp32_both_serial_u.py	2026-12-09 21:12:39.978295689 +0800
+@@ -1,41 +1,15 @@
+-"""wy_fast: KDA chunked WY representation recompute_w_u_fwd (fwd only).
++"""wy_fast fp32ge E3: native FP32 GEMM both loops, u loop serialized.
+ 
+-Per (chunk, batch, head) task it recomputes the WY projection pair:
+-    u[t, h, :]  = A_c @ (beta * v)
+-    w[t, h, :]  = A_c @ (beta * k * 2^g)
+-    kg[t, h, :] = k * 2^(g[n, :] - g)          (use_kg=True)
+-where A_c = A[b, c*BT:(c+1)*BT, h, :] is the chunk matrix (consumed, not
+-produced), g = gk is the per-token cumulative log2 decay, n = chunk last row,
+-BT = chunk_size = 64.
+-
+-Independent migration (no relation to the delivered fla_wy_fast operator; that
+-file serves only as an empirical API-usage reference). Single fused CV kernel,
+-Developer mode, threads=1, bshd contiguous layout, only zero-copy metadata
+-views on the host side.
+-
+-Ascend toolchain adaptations (each mirrored from empirically verified findings
+-of the delivered same-semantics operator on 910B3):
+-1. exp2 has no Ascend backend -> exp(x * ln2).
+-2. gemm_v0 with fp32 A/B operands is broken on this toolchain; the right
+-   operand is split into bf16 hi/lo and accumulated in fp32 L0C (2 gemms,
+-   ~2^-16 relative error, far inside the bf16 output gate).
+-3. GM<->UB and L0C->GM cast-on-copy are broken: bf16 staging buffers + explicit
+-   UB-internal cast copies are used for every dtype transition.
+-4. beta [B, S, H] column extraction (stride=H inside a row) is not a legal
+-   strided T.copy: a flat-view span copy + arith_progression + reinterpretcast
+-   + tile.gather implements it.
+-5. Loop structure: the cross-core pipeline pass supports exactly ONE Pipelined
+-   body per kernel, so both the DV-block loop and the DK-block loop run as
+-   T.serial (DESIGN baseline generic path). Block sizes are chosen as the
+-   largest element of {64, 48, 32, 16} dividing the dim, so every iteration is
+-   a full-width block (no valid-extent tail handling needed).
++Same semantics as wy_fast.py (KDA chunked WY recompute_w_u_fwd, fwd only).
++Only the GEMM precision chain differs: the right operand (beta*v resp.
++beta*k*2^g) stays fp32 and A_c is cast to fp32 once per block, so each
++block GEMM is a single native fp32 gemm_v0 instead of two bf16 hi/lo gemms.
+ """
+ 
+-import tilelang
+ import torch
++import tilelang
+ from tilelang import language as T
+ 
+-# 2^g is computed as exp(g * ln2): exp2 has no Ascend backend mapping.
+ LN2 = 0.6931471805599453
+ 
+ PASS_CONFIGS = {
+@@ -45,45 +19,34 @@
+     tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: True,
+ }
+ 
+-# GEMM N candidates must satisfy the L0A/L0B/L0C fractal floor (N >= 16).
+ _BLOCK_CHOICES = (64, 48, 32, 16)
+ 
+ 
+ def _check_shape(B, S, H, DK, DV, chunk_size):
+-    """Domain gate: reject inputs outside the supported domain."""
+     if chunk_size != 64:
+-        raise ValueError(f"chunk_size={chunk_size} unsupported: only 64 (fixed chunked data model)")
++        raise ValueError(f"chunk_size must be 64, got {chunk_size}")
+     if S % chunk_size != 0:
+-        raise ValueError(
+-            f"S={S} not divisible by chunk_size={chunk_size}: mathematically undefined "
+-            "domain (a trailing partial chunk has no well-defined WY representation)"
+-        )
+-    for dim, name in ((DK, "DK"), (DV, "DV")):
+-        if dim % 16 != 0 or dim < 32:
+-            raise ValueError(f"{name}={dim} must be a multiple of 16 and >= 32 (gemm N fractal floor)")
+-    if B < 1 or H < 1:
+-        raise ValueError(f"B={B}, H={H} must be >= 1")
++        raise ValueError(f"S={S} must be divisible by chunk_size={chunk_size}")
++    if DK % 16 != 0 or DK < 32:
++        raise ValueError(f"DK={DK} must be a multiple of 16 and >= 32")
++    if DV % 16 != 0 or DV < 32:
++        raise ValueError(f"DV={DV} must be a multiple of 16 and >= 32")
+ 
+ 
+ def _check_dtype(k, v, beta, gk, A):
+-    """Domain gate: inputs must be bf16 (k/v/beta/A) with fp32 gates (gk)."""
+-    for name, t in (("k", k), ("v", v), ("beta", beta), ("A", A)):
+-        if t.dtype != torch.bfloat16:
+-            raise ValueError(f"{name} dtype={t.dtype} unsupported: must be bfloat16")
++    if k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16:
++        raise ValueError("k and v must be bfloat16")
++    if beta.dtype != torch.bfloat16 or A.dtype != torch.bfloat16:
++        raise ValueError("beta and A must be bfloat16")
+     if gk.dtype != torch.float32:
+-        raise ValueError(f"gk dtype={gk.dtype} unsupported: must be float32")
++        raise ValueError("gk must be float32")
+ 
+ 
+-def _pick_block_d(dim: int) -> int:
+-    """Largest element of {64, 48, 32, 16} dividing dim (dim is a 16-multiple).
+-
+-    Every resulting block is full-width, so the serial loop body is uniform
+-    and no valid-extent tail handling is required.
+-    """
++def _pick_block_d(dim):
+     for blk in _BLOCK_CHOICES:
+         if dim % blk == 0:
+             return blk
+-    raise ValueError(f"DK/DV={dim} unsupported: must be a multiple of 16")  # unreachable
++    raise ValueError(f"DK/DV={dim} unsupported: must be a multiple of 16")
+ 
+ 
+ @tilelang.jit(out_idx=[5, 6, 7], pass_configs=PASS_CONFIGS)
+@@ -97,7 +60,7 @@
+     bDV = block_DV if block_DV is not None else _pick_block_d(DV)
+     n_blk_k = DK // bDK
+     n_blk_v = DV // bDV
+-    pipe_u = n_blk_v == 2  # C6: exact-2 only (extent-1 Pipelined crashes codegen)
++    pipe_u = False
+ 
+     @T.prim_func
+     def main(
+@@ -118,78 +81,55 @@
+             s0 = bs * BS
+ 
+             # ---- shared prologue: A_c + beta column ----
+-            A_l1 = T.alloc_shared([BS, BS], "bfloat16")
++            a_bf = T.alloc_shared([BS, BS], "bfloat16")
++            a_ub = T.alloc_shared([BS, BS], "float32")
++            A_l1 = T.alloc_shared([BS, BS], "float32")
+             beta_tile = T.alloc_shared([BS * H], "bfloat16")
+             off_i32 = T.alloc_shared([BS], "int32")
+             off_u32 = T.alloc_shared([BS], "uint32")
+             bt_bf = T.alloc_shared([BS], "bfloat16")
+             bt = T.alloc_shared([BS], "float32")
+ 
+-            # beta column: flat span copy of the chunk's [BS, H] block, then a
+-            # byte-offset gather picks the column h (stride H elements).
+             T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
+             T.tile.arith_progression(off_i32, bh * 2, H * 2)
+             T.reinterpretcast(off_u32, off_i32, "uint32_t")
+             T.tile.gather(bt_bf, beta_tile, off_u32, 0)
+-            T.copy(bt_bf, bt)  # bf16 -> fp32 (UB-internal cast)
++            T.copy(bt_bf, bt)
+ 
+-            T.copy(A[bb, s0 : s0 + BS, bh, :], A_l1)
++            T.copy(A[bb, s0 : s0 + BS, bh, :], a_bf)
++            T.copy(a_bf, a_ub)
+ 
+             # ---- u path: u = A_c @ (beta * v), DV block loop ----
+             bt2d_v = T.alloc_shared([BS, bDV], "float32")
+             v_half = T.alloc_shared([BS, bDV], "bfloat16")
+             v_ub = T.alloc_shared([BS, bDV], "float32")
+-            vb_hi_ub = T.alloc_shared([BS, bDV], "bfloat16")
+-            vb_hi_f32 = T.alloc_shared([BS, bDV], "float32")
+-            vb_lo_f32 = T.alloc_shared([BS, bDV], "float32")
+-            vb_lo_ub = T.alloc_shared([BS, bDV], "bfloat16")
+-            vb_hi_l1 = T.alloc_shared([BS, bDV], "bfloat16")
+-            vb_lo_l1 = T.alloc_shared([BS, bDV], "bfloat16")
++            vb_l1 = T.alloc_shared([BS, bDV], "float32")
+             u_frag = T.alloc_fragment([BS, bDV], "float32")
+             u_ub = T.alloc_shared([BS, bDV], "float32")
+             u_half = T.alloc_shared([BS, bDV], "bfloat16")
+ 
+             if pipe_u:
+                 for i_v in T.Pipelined(2, num_stages=2):
+-
++                    T.copy(a_ub, A_l1)
+                     T.copy(V[bb, s0 : s0 + BS, bh, i_v * bDV : (i_v + 1) * bDV], v_half)
+-                    T.copy(v_half, v_ub)  # bf16 -> fp32
+-                    # row-scalar broadcast (Broadcast DMA + one full-tile mul)
++                    T.copy(v_half, v_ub)
+                     T.tile.broadcast(bt2d_v, bt, axis=1)
+                     T.tile.mul(v_ub, v_ub, bt2d_v)
+-                    # bf16 hi/lo split of beta*v (A stays bf16: exact operand)
+-                    T.copy(v_ub, vb_hi_ub)
+-                    T.copy(vb_hi_ub, vb_hi_f32)
+-                    T.tile.sub(vb_lo_f32, v_ub, vb_hi_f32)
+-                    T.copy(vb_lo_f32, vb_lo_ub)
+-                    T.copy(vb_hi_ub, vb_hi_l1)
+-                    T.copy(vb_lo_ub, vb_lo_l1)
+-                    T.gemm_v0(A_l1, vb_hi_l1, u_frag, init=True)
+-                    T.gemm_v0(A_l1, vb_lo_l1, u_frag, init=False)
+-                    # L0C -> GM staged through UB with explicit fp32->bf16 cast
++                    T.copy(v_ub, vb_l1)
++                    T.gemm_v0(A_l1, vb_l1, u_frag, init=True)
+                     T.copy(u_frag, u_ub)
+                     T.copy(u_ub, u_half)
+                     T.copy(u_half, U[bb, s0 : s0 + BS, bh, i_v * bDV : (i_v + 1) * bDV])
+ 
+-
+             else:
+                 for i_v in T.serial(n_blk_v):
+-
++                    T.copy(a_ub, A_l1)
+                     T.copy(V[bb, s0 : s0 + BS, bh, i_v * bDV : (i_v + 1) * bDV], v_half)
+-                    T.copy(v_half, v_ub)  # bf16 -> fp32
+-                    # row-scalar broadcast (Broadcast DMA + one full-tile mul)
++                    T.copy(v_half, v_ub)
+                     T.tile.broadcast(bt2d_v, bt, axis=1)
+                     T.tile.mul(v_ub, v_ub, bt2d_v)
+-                    # bf16 hi/lo split of beta*v (A stays bf16: exact operand)
+-                    T.copy(v_ub, vb_hi_ub)
+-                    T.copy(vb_hi_ub, vb_hi_f32)
+-                    T.tile.sub(vb_lo_f32, v_ub, vb_hi_f32)
+-                    T.copy(vb_lo_f32, vb_lo_ub)
+-                    T.copy(vb_hi_ub, vb_hi_l1)
+-                    T.copy(vb_lo_ub, vb_lo_l1)
+-                    T.gemm_v0(A_l1, vb_hi_l1, u_frag, init=True)
+-                    T.gemm_v0(A_l1, vb_lo_l1, u_frag, init=False)
+-                    # L0C -> GM staged through UB with explicit fp32->bf16 cast
++                    T.copy(v_ub, vb_l1)
++                    T.gemm_v0(A_l1, vb_l1, u_frag, init=True)
+                     T.copy(u_frag, u_ub)
+                     T.copy(u_ub, u_half)
+                     T.copy(u_half, U[bb, s0 : s0 + BS, bh, i_v * bDV : (i_v + 1) * bDV])
+@@ -202,12 +142,7 @@
+             gL_ub = T.alloc_shared([BS, bDK], "float32")
+             gexp_ub = T.alloc_shared([BS, bDK], "float32")
+             kbg_f32 = T.alloc_shared([BS, bDK], "float32")
+-            kbg_hi_ub = T.alloc_shared([BS, bDK], "bfloat16")
+-            kbg_hi_f32 = T.alloc_shared([BS, bDK], "float32")
+-            kbg_lo_f32 = T.alloc_shared([BS, bDK], "float32")
+-            kbg_lo_ub = T.alloc_shared([BS, bDK], "bfloat16")
+-            kbg_hi_l1 = T.alloc_shared([BS, bDK], "bfloat16")
+-            kbg_lo_l1 = T.alloc_shared([BS, bDK], "bfloat16")
++            kbg_l1 = T.alloc_shared([BS, bDK], "float32")
+             w_frag = T.alloc_fragment([BS, bDK], "float32")
+             w_ub = T.alloc_shared([BS, bDK], "float32")
+             w_half = T.alloc_shared([BS, bDK], "bfloat16")
+@@ -217,29 +152,21 @@
+             kg_half = T.alloc_shared([BS, bDK], "bfloat16")
+ 
+             for i_k in T.serial(n_blk_k):
++                T.copy(a_ub, A_l1)
+                 T.copy(K[bb, s0 : s0 + BS, bh, i_k * bDK : (i_k + 1) * bDK], k_half)
+-                T.copy(k_half, k_ub)  # bf16 -> fp32
++                T.copy(k_half, k_ub)
+                 T.copy(G[bb, s0 : s0 + BS, bh, i_k * bDK : (i_k + 1) * bDK], g_ub)
+                 T.tile.mul(gL_ub, g_ub, LN2)
+                 T.tile.exp(gexp_ub, gL_ub)
+-                # row-scalar broadcast + full-tile mul: kbg = k * beta * 2^g
+                 T.tile.broadcast(bt2d_k, bt, axis=1)
+                 T.tile.mul(kbg_f32, k_ub, bt2d_k)
+                 T.tile.mul(kbg_f32, kbg_f32, gexp_ub)
+-                # bf16 hi/lo split of K_bg
+-                T.copy(kbg_f32, kbg_hi_ub)
+-                T.copy(kbg_hi_ub, kbg_hi_f32)
+-                T.tile.sub(kbg_lo_f32, kbg_f32, kbg_hi_f32)
+-                T.copy(kbg_lo_f32, kbg_lo_ub)
+-                T.copy(kbg_hi_ub, kbg_hi_l1)
+-                T.copy(kbg_lo_ub, kbg_lo_l1)
+-                T.gemm_v0(A_l1, kbg_hi_l1, w_frag, init=True)
+-                T.gemm_v0(A_l1, kbg_lo_l1, w_frag, init=False)
++                T.copy(kbg_f32, kbg_l1)
++                T.gemm_v0(A_l1, kbg_l1, w_frag, init=True)
+                 T.copy(w_frag, w_ub)
+                 T.copy(w_ub, w_half)
+                 T.copy(w_half, W[bb, s0 : s0 + BS, bh, i_k * bDK : (i_k + 1) * bDK])
+-                # kg = k * 2^(g_n - g): column broadcast via Broadcast DMA
+-                # + full-tile 2D chain
++                # kg = k * 2^(g_n - g)
+                 T.copy(G[bb, s0 + BS - 1, bh, i_k * bDK : (i_k + 1) * bDK], gn_ub)
+                 T.tile.mul(gn_ub, gn_ub, LN2)
+                 T.tile.broadcast(gn2d_ub, gn_ub, axis=0)
+@@ -253,12 +180,8 @@
+ 
+ 
+ def wy_fast(k, v, beta, gk, A, chunk_size=64, use_kg=True):
+-    """fwd host API. k/v/beta/A bf16, gk fp32 -> (w, u, kg) bf16.
+-
+-    use_kg=False is outside the migration scope (proto: use_kg=True fixed);
+-    the parameter is kept for interface parity.
+-    """
+-    assert use_kg, "use_kg=False is not in the migration scope (proto)"
++    """fwd host API. k/v/beta/A bf16, gk fp32 -> (w, u, kg) bf16."""
++    assert use_kg, "use_kg=False is outside the supported domain"
+     B, S, H, DK = k.shape
+     DV = v.shape[-1]
+     _check_shape(B, S, H, DK, DV, chunk_size)
+@@ -267,7 +190,7 @@
+ 
+     kernel = wy_fast_fwd(B, S, H, DK, DV, chunk_size)
+     w, u, kg = kernel(k, v, beta_flat, gk, A)
+-    # no internal synchronize: upstream wrapper parity (the harness owns it)
++    # no internal synchronize (the benchmark harness owns timing)
+     return w, u, kg
+ 
+ 

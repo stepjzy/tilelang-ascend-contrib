@@ -1,0 +1,98 @@
+$ python3 -V
+Python 3.12.9
+
+
+$ python3 -c 'import torch; print(torch.__version__)'
+2.7.1+cpu
+[W1209 21:00:46.495961312 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+
+$ python3 -c 'import torch_npu; print(torch_npu.__version__)'
+2.7.1.post11
+[W1209 21:00:52.839738345 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+
+$ python3 -c 'import tilelang; print(tilelang.__version__)'
+0.1.4+330ccc4e9c42a6e956b7685f7ae6b233ff351dba
+[W1209 21:01:00.948993951 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+
+$ npu-smi info -t board -i 0 2>/dev/null || npu-smi info 2>/dev/null | head -30
+Invalid card id.
+Error parameter of -i
+Usage: npu-smi info <watch|proc|-h|-m|-l|-t type> [Options...]
+
+Commands:
+       watch          Show all device's status in scrolling format
+       proc           Show device's matrix process status in scrolling format
+       -h, --help     Show this help text and exit
+       -m             Show all device's mapping information
+       -l             Show all device's topology information
+       -t type        Show information for type
+                      type: board, flash, memory, usages, sensors, temp, power, volt, mac-addr,
+                            common, health, product, ecc, ip, sys-time, i2c_check, work-mode,
+                            ecc-enable, p2p-enable, ssh-enable, license, customized-info, device-share,
+                            device-share-cfg-recover, nve-level, aicpu-config, pcie-err, mcu-monitor,
+                            err-count, boot-area, vnpu-mode, info-vnpu, vnpu-svm, cpu-num-cfg,
+                            first-power-on-date, proc-mem, phyid-remap, vnpu-cfg-recover, key-manage,
+                            template-info, pkcs-enable, p2p-mem-cfg, pwm-mode, pwm-duty-ratio,
+                            boot-select, topo, hccs, sio-info, spod-info, tls-csr-get, tls-cert,
+                            tls-cert-period, rootkey, hccs-bw, cpu-freq-up, sys-log-info, hccs-credit,
+                            custom-op-secverify-enable, custom-op-secverify-mode, op-timeout,
+                            custom-op-secverify-cert.
+
+Options:
+       -i %d          Card ID
+       -c %d          Chip ID
+       -p %d          Chip Physical ID
++------------------------------------------------------------------------------------------------+
+| npu-smi 25.5.0                   Version: 25.5.0                                               |
++---------------------------+---------------+----------------------------------------------------+
+| NPU   Name                | Health        | Power(W)    Temp(C)           Hugepages-Usage(page)|
+| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB)  HBM-Usage(MB)        |
++===========================+===============+====================================================+
+| 4     910B3               | OK            | 82.3        34                0    / 0             |
+| 0                         | 0000:0A:00.0  | 0           0    / 0          6051 / 65536         |
++===========================+===============+====================================================+
++---------------------------+---------------+----------------------------------------------------+
+| NPU     Chip              | Process id    | Process name             | Process memory(MB)      |
++===========================+===============+====================================================+
+| 4       0                 | 150614        | python                   | 2624                    |
++===========================+===============+====================================================+
+
+
+$ ls /usr/local/Ascend/ascend-toolkit/ 2>/dev/null
+
+
+$ cat /usr/local/Ascend/ascend-toolkit/latest/*/ascend_toolkit_install.info 2>/dev/null | head -8
+
+
+$ cat /usr/local/Ascend/driver/version.info 2>/dev/null
+Version=25.5.0
+ascendhal_version=7.35.23
+aicpu_version=1.0
+tdt_version=1.0
+log_version=1.0
+prof_version=2.0
+dvppkernels_version=1.1
+tsfw_version=1.0
+Innerversion=V100R001C23SPC005B219
+compatible_version=[V100R001C19],[V100R001C20],[V100R001C21],[V100R001C22],[V100R001C23]
+compatible_version_fw=[7.0.0,8.9.9]
+package_version=25.5.0
+
+
+$ echo CATLASS:
+CATLASS:
+
+
+$ python3 -c 'import tilelang, os; p=os.path.join(os.path.dirname(tilelang.__file__)); print(p)'
+/mnt/workspace/tilelang-ascend/tilelang
+[W1209 21:01:10.432853417 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+
+$ env | grep -E 'ASCEND|CANN|LD_LIBRARY|PYTHONPATH' | sort
+ASCEND_AICPU_PATH=/home/developer/Ascend/cann-9.2.0
+ASCEND_HOME_PATH=/home/developer/Ascend/cann-9.2.0
+ASCEND_OPP_PATH=/home/developer/Ascend/cann-9.2.0/opp
+ASCEND_TOOLKIT_HOME=/home/developer/Ascend/cann-9.2.0
+LD_LIBRARY_PATH=/home/developer/Ascend/cann-9.2.0/tools/simulator/Ascend910B1/lib:/home/developer/Ascend/cann/tools/msdebug/lib:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64:/opt/buildtools/python-3.12.9/lib:/home/developer/Ascend/cann-9.2.0/lib64:/home/developer/Ascend/cann-9.2.0/lib64/plugin/opskernel:/home/developer/Ascend/cann-9.2.0/lib64/plugin/nnengine:/home/developer/Ascend/cann-9.2.0/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64:/opt/buildtools/python-3.12.9/lib:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver
+PYTHONPATH=/home/developer/Ascend/cann-9.2.0/python/site-packages:/home/developer/Ascend/cann-9.2.0/opp/built-in/op_impl/ai_core/tbe:/mnt/workspace/tilelang-ascend:
+
+
