@@ -1,0 +1,7 @@
+A-HOIST COMPILE+PRECISION ##########
+[W1209 22:53:56.460703601 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+[W1209 22:54:01.197510194 NPUCachingAllocator.cpp:198] Warning: The current CANN and Soc Version require processing for 32 padding size, with memory allocation. (function operator())
+SHAPE (2,256,2,32,64) PASS :: w:ratio=1.0000,max_abs=6.250e-02 u:ratio=1.0000,max_abs=6.250e-02 kg:ratio=1.0000,max_abs=0.000e+00
+SHAPE (1,8192,64,128,128) FAIL :: w:ratio=0.0001,max_abs=5.280e+02 u:ratio=0.5001,max_abs=6.275e+01 kg:ratio=1.0000,max_abs=2.500e-01
+FINAL: NOT_ALL_PASS
+HOIST_EXIT=0
