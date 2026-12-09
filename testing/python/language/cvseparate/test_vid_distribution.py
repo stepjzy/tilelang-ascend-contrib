@@ -3093,3 +3093,183 @@ def test_vid_p05_divergent_fullwidth_race(threads):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+# ============================================================
+# 42) P0-2: diagonal store must not be treated as full coverage
+# ============================================================
+
+
+def p02_diagonal_store(threads):
+    """ub[i,i] writes only the diagonal of a (64,32) buffer: 64 of
+    2048 elements. The buffer is NOT fully covered -> GM write must be
+    rejected at threads=2."""
+
+    @T.prim_func
+    def main(O: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            for i in range(BS):
+                a_ub[i, i % K] = 1.0
+            T.copy(a_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_p02_diagonal_store(threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
+            tilelang.compile(p02_diagonal_store(threads), out_idx=[0], pass_configs=pass_configs, target="ascendc")
+        return
+    tilelang.compile(p02_diagonal_store(threads), out_idx=[0], pass_configs=pass_configs, target="ascendc")
+
+
+def p02_first_column_store(threads):
+    """ub[i, 0] writes only the first column: 64 of 2048 elements.
+    The multi-dim check must reject this."""
+
+    @T.prim_func
+    def main(O: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            for i in range(BS):
+                a_ub[i, 0] = 1.0
+            T.copy(a_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_p02_first_column_store(threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
+            tilelang.compile(p02_first_column_store(threads), out_idx=[0], pass_configs=pass_configs, target="ascendc")
+        return
+    tilelang.compile(p02_first_column_store(threads), out_idx=[0], pass_configs=pass_configs, target="ascendc")
+
+
+# ============================================================
+# 43) P0-5: loop cumulative coverage for row-by-row tile ops
+# ============================================================
+
+
+def p05_row_tile_loop(threads):
+    """The classic row-by-row tile pattern: for i: add(c[i,:],
+    a[i,:], b[i,:]). Each iteration writes one row (K elements), the
+    loop runs BS times: cumulative = BS*K = the whole buffer. Must
+    COMPILE and produce correct results."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), B: T.Tensor((BS, K), "float32"), O: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            b_ub = T.alloc_shared((BS, K), "float32")
+            c_ub = T.alloc_shared((BS, K), "float32")
+            T.copy(A, a_ub)
+            T.copy(B, b_ub)
+            for i in range(BS):
+                T.tile.add(c_ub[i, :], a_ub[i, :], b_ub[i, :])
+            T.copy(c_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_p05_row_tile_loop(threads):
+    BS, K = 64, 32
+    if threads == 2:
+        # threads=2 requires the NPU; if the environment is broken,
+        # this test is expected to fail with a non-vid_value_flow error
+        # (which is an environment issue, not a code issue).
+        try:
+            func = tilelang.compile(p05_row_tile_loop(threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+            a = torch.randn(BS, K).npu()
+            b = torch.randn(BS, K).npu()
+            out = func(a, b)
+            torch.npu.synchronize()
+            torch.testing.assert_close(out.cpu(), a.cpu() + b.cpu(), rtol=1e-2, atol=1e-2)
+        except tvm.error.TVMError as e:
+            if "vid_value_flow" in str(e):
+                pytest.fail(f"P0-5 regression: row tile loop rejected: {e}")
+            raise
+        return
+    func = tilelang.compile(p05_row_tile_loop(threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+    a = torch.randn(BS, K).npu()
+    b = torch.randn(BS, K).npu()
+    out = func(a, b)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), a.cpu() + b.cpu(), rtol=1e-2, atol=1e-2)
+
+
+def p05_partial_row_loop(threads):
+    """Only writes half the rows: cumulative = (BS/2)*K != BS*K.
+    Must be rejected (partial coverage)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), B: T.Tensor((BS, K), "float32"), O: T.Tensor((BS, K), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            b_ub = T.alloc_shared((BS, K), "float32")
+            c_ub = T.alloc_shared((BS, K), "float32")
+            T.copy(A, a_ub)
+            T.copy(B, b_ub)
+            for i in range(BS // 2):
+                T.tile.add(c_ub[i, :], a_ub[i, :], b_ub[i, :])
+            T.copy(c_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_p05_partial_row_loop(threads):
+    BS, K = 64, 32
+    if threads == 2:
+        with pytest.raises(tvm.error.TVMError, match="vid_value_flow"):
+            tilelang.compile(p05_partial_row_loop(threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+        return
+    tilelang.compile(p05_partial_row_loop(threads), out_idx=[2], pass_configs=pass_configs, target="ascendc")
+
+
+# ============================================================
+# 44) P0-6: same-buffer lifecycle (fill->copy->reduce->copy)
+# ============================================================
+
+
+def p06_same_buffer_lifecycle(threads):
+    """Same r_ub: fill 3.0 -> copy O1 (plain store), then reduce_sum
+    overwrites -> copy O2 (merge). Two different writeback decisions
+    for the SAME buffer at different program points."""
+
+    @T.prim_func
+    def main(A: T.Tensor((BS, K), "float32"), O1: T.Tensor((K,), "float32"), O2: T.Tensor((K,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_ub = T.alloc_shared((BS, K), "float32")
+            r_ub = T.alloc_shared((K,), "float32")
+            T.copy(A, a_ub)
+            T.tile.fill(r_ub, 3.0)
+            T.copy(r_ub, O1)
+            T.reduce_sum(a_ub, r_ub, dim=0, clear=True)
+            T.copy(r_ub, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_vid_p06_same_buffer_lifecycle(threads):
+    BS, K = 64, 32
+    try:
+        func = tilelang.compile(p06_same_buffer_lifecycle(threads), out_idx=[1, 2], pass_configs=pass_configs, target="ascendc")
+        a = torch.randn(BS, K).npu()
+        o1, o2 = func(a)
+        torch.npu.synchronize()
+        assert bool((o1.cpu() == 3.0).all()), f"O1 should be 3.0, got {o1.cpu()[:4]}"
+        torch.testing.assert_close(o2.cpu(), a.cpu().sum(0), rtol=1e-2, atol=1e-2)
+    except tvm.error.TVMError as e:
+        if "vid_value_flow" in str(e) and threads == 2:
+            pytest.fail(f"P0-6: same-buffer lifecycle rejected at threads=2: {e}")
+        raise
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

@@ -5,7 +5,21 @@
  * \file vid_value_flow_analysis.cc
  * \brief Layer-2 value-flow solver (see vid_value_flow_analysis.h).
  *
- * Round-7 correctness model:
+ * Round-9 region coverage model:
+ *  - CopyCoversWholeBuffer checks the actual transfer size (the dst
+ *    access_ptr's extent or the copy's trailing size), not just the
+ *    buffer total elements (P0-1).
+ *  - StoreCoversVidHalf rejects diagonal accesses (ub[i,i]) by
+ *    requiring different loop vars for different dims (P0-2).
+ *  - Loop cumulative coverage: a tile op writing a sub-region inside
+ *    a loop records the per-iteration write; at the loop exit, if
+ *    per_iteration_extent * loop_extent >= buffer_total and the loop
+ *    provably starts at 0, the buffer is fully covered (P0-5). This
+ *    restores the row-by-row tile kernel pattern:
+ *      for i: T.tile.add(dst[i,:], src[i,:], b[i,:])
+ *    where each iteration writes one row but the loop covers all rows.
+ *
+ * Round-7 correctness model (preserved):
  *  - State lattice: Uninitialized is the BOTTOM (reads are undefined);
  *    Unknown is the TOP. JoinStates operates over the UNION of keys,
  *    treating a key absent from one side as Uninitialized there (P0-1).
@@ -612,10 +626,13 @@ private:
     if (LoopGuaranteedAtLeastOnce(op->extent)) {
       state_ = current;
       loop_scopes_.push_back(scope);
+      loop_body_writes_.clear();
       SolveStmt(op->body, body_ctx);
       loop_scopes_.pop_back();
+      ApplyLoopCumulativeCoverage(op);
     } else {
       state_ = JoinStates(entry, current);
+      loop_body_writes_.clear();
     }
   }
 
@@ -690,6 +707,9 @@ private:
     if (store->indices.size() != buffer->shape.size()) {
       return false;
     }
+    // Track which loop var covers each dim: different dims with size > 1
+    // must use DIFFERENT loop vars (ub[i,i] writes only the diagonal).
+    std::set<const void*> used_vars;
     for (size_t d = 0; d < store->indices.size(); ++d) {
       const IntImmNode *dim_imm = buffer->shape[d].as<IntImmNode>();
       if (dim_imm == nullptr) {
@@ -702,6 +722,10 @@ private:
       if (idx_var == nullptr) {
         return false;
       }
+      if (used_vars.count(idx_var) > 0) {
+        return false; // same var covers multiple dims: diagonal access
+      }
+      used_vars.insert(idx_var);
       bool covered = false;
       for (const LoopScope &scope : loop_scopes_) {
         if (scope.loop_var.get() == idx_var) {
@@ -1003,11 +1027,14 @@ private:
   }
 
   // P0-1: the copy must provably transfer enough elements to cover
-  // the WHOLE destination buffer. A [4] source cannot cover a [32] dst.
+  // the WHOLE destination buffer. Checks BOTH the region access (the
+  // dst must start at 0) and the actual transfer size (the source
+  // must be at least as large as the destination). A sub-region copy
+  // (same buffer sizes but only partial transfer) is caught by
+  // checking the copy's access_ptr extent or trailing size.
   bool CopyCoversWholeBuffer(const CallNode *call,
                              const BufferLoad &src_load,
                              const BufferLoad &dst_load) {
-    (void)call;
     for (const PrimExpr &idx : dst_load->indices) {
       if (const IntImmNode *imm = idx.as<IntImmNode>()) {
         if (imm->value != 0) {
@@ -1020,6 +1047,31 @@ private:
     int64_t dst_total = BufferElementCount(dst_load->buffer->name);
     if (dst_total < 0) {
       return false;
+    }
+    // Check the actual copy transfer size: the access_ptr's extent
+    // (args[3]) or the copy's trailing size arg. If either is
+    // available and smaller than the dst total, the copy is partial.
+    int64_t transfer_size = -1;
+    // Try the dst region's access_ptr extent.
+    if (call->args.size() > 1) {
+      if (const CallNode *dst_call = call->args[1].as<CallNode>()) {
+        if (dst_call->op.same_as(builtin::tvm_access_ptr()) &&
+            dst_call->args.size() >= 4) {
+          if (const IntImmNode *ext = dst_call->args[3].as<IntImmNode>()) {
+            transfer_size = ext->value;
+          }
+        }
+      }
+    }
+    // Fall back to the copy's trailing size arg.
+    if (transfer_size < 0 && call->args.size() > 2) {
+      if (const IntImmNode *sz =
+              call->args[call->args.size() - 1].as<IntImmNode>()) {
+        transfer_size = sz->value;
+      }
+    }
+    if (transfer_size >= 0 && transfer_size < dst_total) {
+      return false; // the transfer provably does not cover the dst
     }
     int64_t src_total = -1;
     if (facts_.ub_buffers.count(src_load->buffer) > 0) {
@@ -1284,11 +1336,27 @@ private:
     if (dst.empty()) {
       return;
     }
-    // P0-3: partial-region writes (the trailing size does not cover
-    // the whole buffer) cannot establish a fresh state.
+    // P0-3/P0-5: partial-region writes cannot immediately establish a
+    // fresh state. Inside a loop whose cumulative coverage provably
+    // covers the whole buffer, the state is established at the loop
+    // EXIT (not during the body — the current iteration's write is
+    // partial). Outside any loop, partial coverage is simply Unknown.
     if (!TrailingSizeCoversWholeBuffer(call, dst_idx) ||
         !AccessPtrCoversWholeBuffer(call->args[dst_idx], dst)) {
-      SetState(dst, Make(VidValueKind::kUnknown));
+      if (loop_scopes_.empty()) {
+        SetState(dst, Make(VidValueKind::kUnknown));
+        return;
+      }
+      // Record the per-iteration write for the loop-exit check.
+      int64_t write_size = -1;
+      if (const IntImmNode *sz =
+              call->args[call->args.size() - 1].as<IntImmNode>()) {
+        write_size = sz->value;
+      }
+      RecordLoopBodyWrite(dst, write_size);
+      // Do NOT change the state: the loop exit decides. If the buffer
+      // is read during the loop, it sees the entry state (sound: the
+      // current iteration's write is only partial).
       return;
     }
     std::vector<std::string> operands;
@@ -1564,6 +1632,68 @@ private:
   VidWritebackPlan writebacks_;
   bool needs_merge_flag_ = false;
   std::vector<std::string> rejections_;
+
+  // Loop-exit cumulative coverage tracking (P0-5).
+  struct LoopWriteRecord {
+    std::string buffer;
+    int64_t per_iteration_extent; // -1 if symbolic
+  };
+  std::vector<LoopWriteRecord> loop_body_writes_;
+
+  void RecordLoopBodyWrite(const std::string &dst, int64_t write_size) {
+    for (const auto &rec : loop_body_writes_) {
+      if (rec.buffer == dst) {
+        return;
+      }
+    }
+    loop_body_writes_.push_back({dst, write_size});
+  }
+
+  // At the loop exit, check whether the cumulative write coverage
+  // (per-iteration extent * loop count) covers the whole buffer.
+  // Only applies when the loop provably starts at 0 and the per-
+  // iteration write size is static.
+  void ApplyLoopCumulativeCoverage(const ForNode *op) {
+    if (loop_body_writes_.empty()) {
+      return;
+    }
+    int64_t loop_count = -1;
+    if (const IntImmNode *ext = op->extent.as<IntImmNode>()) {
+      loop_count = ext->value;
+    }
+    if (loop_count <= 0) {
+      loop_body_writes_.clear();
+      return;
+    }
+    bool min_is_zero = false;
+    if (const IntImmNode *min_imm = op->min.as<IntImmNode>()) {
+      min_is_zero = (min_imm->value == 0);
+    } else {
+      min_is_zero = analyzer_.CanProve(op->min == 0);
+    }
+    if (!min_is_zero) {
+      loop_body_writes_.clear();
+      return;
+    }
+    for (const LoopWriteRecord &rec : loop_body_writes_) {
+      if (rec.per_iteration_extent <= 0) {
+        continue; // symbolic write size: cannot prove
+      }
+      int64_t total = BufferElementCount(rec.buffer);
+      if (total > 0 &&
+          rec.per_iteration_extent * loop_count >= total) {
+        // The loop provably covers the whole buffer.
+        if (layout_.Get(rec.buffer) == VidStorageLayout::kRowSplit) {
+          SetState(rec.buffer, Make(VidValueKind::kPartitioned));
+        } else {
+          SetState(rec.buffer, Make(VidValueKind::kReplicated));
+        }
+      }
+      // else: partial cumulative coverage — the state stays at whatever
+      // the fixpoint produced (Unknown if never fully written).
+    }
+    loop_body_writes_.clear();
+  }
 };
 
 } // namespace
