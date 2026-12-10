@@ -1,0 +1,3 @@
+env-health re-test 2026-12-10: tilelang.cache.clear_cache() then recompile
+fp32_native; shapes (1,8192,64,128,128)/(1,128,1,128,128)/(2,256,2,32,64):
+w/u/kg ratio all 1.0 (max_abs 0.25/0.125/0.25; 1.91e-06/0/0; 9.77e-04/7.81e-03/0)

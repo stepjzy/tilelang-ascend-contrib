@@ -1,0 +1,10 @@
+[W1210 19:46:52.357878023 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+[W1210 19:46:57.432385631 NPUCachingAllocator.cpp:198] Warning: The current CANN and Soc Version require processing for 32 padding size, with memory allocation. (function operator())
+--- t3 rep 0 ---
+O1: ratio=0.000732 max_abs=nan max_rel=nan bad_count=3980
+  sample actual  = [4.150517416584649e+19, -9.592667206299156e+17, -3.019806626980426e-13, 0.0]
+  sample golden  = [-0.55859375, 0.6171875, -1.1171875, -0.1630859375]
+O2: ratio=0.000000 max_abs=65.96468353 max_rel=1.000000 bad_count=4096
+  sample actual  = [0.0, 0.0, 0.0, 0.0]
+  sample golden  = [-8.52913761138916, 29.68523406982422, -25.213157653808594, 3.426274061203003]
+RESULT=FAIL
