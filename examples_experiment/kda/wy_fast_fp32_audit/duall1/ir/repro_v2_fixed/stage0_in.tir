@@ -1,0 +1,54 @@
+# from tvm.script import ir as I
+# from tvm.script import tir as T
+
+@I.ir_module
+class Module:
+    @T.prim_func
+    def main(A1: T.Buffer((1, 128, 64), "bfloat16"), A2: T.Buffer((1, 128, 64), "bfloat16"), X: T.Buffer((1, 128, 64), "float32"), Y: T.Buffer((1, 128, 64), "float32"), O1: T.Buffer((1, 128, 64), "bfloat16"), O2: T.Buffer((1, 128, 64), "bfloat16")):
+        T.func_attr({"npu_cv_ratio": "cv_1_1"})
+        # with T.block("root"):
+        cid = T.launch_thread("blockIdx.x", 2)
+        vid = T.launch_thread("threadIdx.x", 1)
+        with T.block("tilelang_root"):
+            bs = T.int32()
+            T.reads(A1[cid // 2, bs * 64, 0], A2[cid // 2, bs * 64, 0], X[cid // 2, bs * 64, 0:65], O1[cid // 2, bs * 64, 0:65], Y[cid // 2, bs * 64, 0:65], O2[cid // 2, bs * 64, 0:65])
+            T.writes()
+            T.block_attr({"tilelang.is_npu_kernel_frame_dev_mode": T.bool(True)})
+            a1_bf = T.alloc_buffer((64, 64), "bfloat16", scope="shared")
+            a2_bf = T.alloc_buffer((64, 64), "bfloat16", scope="shared")
+            src_ub1 = T.alloc_buffer((64, 64), scope="shared")
+            src_ub2 = T.alloc_buffer((64, 64), scope="shared")
+            A_l1 = T.alloc_buffer((64, 64), scope="shared.l1")
+            D_l1 = T.alloc_buffer((64, 64), scope="shared.l1")
+            f1 = T.alloc_buffer((64, 64), scope="local.fragment")
+            f1_ub = T.alloc_buffer((64, 64), scope="shared")
+            f1_half = T.alloc_buffer((64, 64), "bfloat16", scope="shared")
+            x_l1 = T.alloc_buffer((64, 64), scope="shared")
+            y_l1 = T.alloc_buffer((64, 64), scope="shared")
+            f1_1 = T.alloc_buffer((64, 64), scope="local.fragment")
+            f2 = T.alloc_buffer((64, 64), scope="local.fragment")
+            f1_ub_1 = T.alloc_buffer((64, 64), scope="shared")
+            f2_ub = T.alloc_buffer((64, 64), scope="shared")
+            f1_half_1 = T.alloc_buffer((64, 64), "bfloat16", scope="shared")
+            f2_half = T.alloc_buffer((64, 64), "bfloat16", scope="shared")
+            with T.LetStmt(cid % 2, var=bs):
+                bb: T.int32 = cid // 2
+                s0: T.int32 = bs * 64
+                T.ascend_copy(T.region(A1[bb, s0, 0], 1, 1, 64, 64), T.region(a1_bf[0, 0], 2, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                T.ascend_copy(T.region(a1_bf[0, 0], 1, 64, 64), T.region(src_ub1[0, 0], 2, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                T.ascend_copy(T.region(A2[bb, s0, 0], 1, 1, 64, 64), T.region(a2_bf[0, 0], 2, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                T.ascend_copy(T.region(a2_bf[0, 0], 1, 64, 64), T.region(src_ub2[0, 0], 2, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                for i in range(2):
+                    T.ascend_copy(T.region(src_ub1[0, 0], 1, 64, 64), T.region(A_l1[0, 0], 2, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                    T.ascend_copy(T.region(X[bb, s0, i * 64], 1, 1, 64, 64), T.region(x_l1[0, 0], 2, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                    T.ascend_gemm_v0("gemm_v0<float, float, 64, 64, 64, false, false, 128, false>", T.tvm_access_ptr(T.type_annotation("float32"), A_l1.data, 0, 4096, 1), T.tvm_access_ptr(T.type_annotation("float32"), x_l1.data, 0, 4096, 1), T.tvm_access_ptr(T.type_annotation("float32"), f1_1.data, 0, 4096, 2), T.bool(True), 64)
+                    T.ascend_copy(T.region(f1_1[0, 0], 1, 64, 64), T.region(f1_ub_1[0, 0], 2, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                    T.ascend_copy(T.region(f1_ub_1[0, 0], 1, 64, 64), T.region(f1_half_1[0, 0], 2, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                    T.ascend_copy(T.region(f1_half_1[0, 0], 1, 64, 64), T.region(O1[bb, s0, i * 64], 2, 1, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                for i in range(2):
+                    T.ascend_copy(T.region(src_ub2[0, 0], 1, 64, 64), T.region(D_l1[0, 0], 2, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                    T.ascend_copy(T.region(Y[bb, s0, i * 64], 1, 1, 64, 64), T.region(y_l1[0, 0], 2, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                    T.ascend_gemm_v0("gemm_v0<float, float, 64, 64, 64, false, false, 128, false>", T.tvm_access_ptr(T.type_annotation("float32"), D_l1.data, 0, 4096, 1), T.tvm_access_ptr(T.type_annotation("float32"), y_l1.data, 0, 4096, 1), T.tvm_access_ptr(T.type_annotation("float32"), f2.data, 0, 4096, 2), T.bool(True), 64)
+                    T.ascend_copy(T.region(f2[0, 0], 1, 64, 64), T.region(f2_ub[0, 0], 2, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                    T.ascend_copy(T.region(f2_ub[0, 0], 1, 64, 64), T.region(f2_half[0, 0], 2, 64, 64), T.bool(False), T.bool(False), 0, 0)
+                    T.ascend_copy(T.region(f2_half[0, 0], 1, 64, 64), T.region(O2[bb, s0, i * 64], 2, 1, 64, 64), T.bool(False), T.bool(False), 0, 0)

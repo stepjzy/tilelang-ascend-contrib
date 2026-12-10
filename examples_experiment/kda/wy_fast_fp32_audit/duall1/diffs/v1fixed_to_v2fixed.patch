@@ -1,0 +1,32 @@
+--- repro_v1_fixed.py	2026-12-10 11:52:09.143118365 +0800
++++ repro_v2_fixed.py	2026-12-10 11:52:09.143118365 +0800
+@@ -1,7 +1,7 @@
+ """Dual-source minimal repro: two DIFFERENT UB sources written to L1, two GEMMs.
+ 
+-Variant: v1_same_l1
+-  two different UB sources (src_ub1/src_ub2) both copied into the SAME L1 buffer A_l1
++Variant: v2_dual_l1
++  two different UB sources copied into two INDEPENDENT L1 buffers A_l1/D_l1
+ Inputs: A1,A2 (bf16 sources, different data), X,Y (fp32 GEMM operands),
+         O1,O2 (bf16 outputs). Two serial loops, one GEMM each, native fp32
+         GEMM, same critical pass_configs as the wy_fast experiments.
+@@ -45,6 +45,7 @@
+             src_ub1 = T.alloc_shared([BS, BS], "float32")
+             src_ub2 = T.alloc_shared([BS, BS], "float32")
+             A_l1 = T.alloc_L1([BS, BS], "float32")
++            D_l1 = T.alloc_L1([BS, BS], "float32")
+             f1 = T.alloc_fragment([BS, BS], "float32")
+             f1_ub = T.alloc_shared([BS, BS], "float32")
+             f1_half = T.alloc_shared([BS, BS], "bfloat16")
+@@ -71,9 +72,9 @@
+                 T.copy(f1_half, O1[bb, s0 : s0 + BS, i * BS : (i + 1) * BS])
+ 
+             for i in T.serial(2):
+-                T.copy(src_ub2, A_l1)
++                T.copy(src_ub2, D_l1)
+                 T.copy(Y[bb, s0 : s0 + BS, i * BS : (i + 1) * BS], y_l1)
+-                T.gemm_v0(A_l1, y_l1, f2, init=True)
++                T.gemm_v0(D_l1, y_l1, f2, init=True)
+                 T.copy(f2, f2_ub)
+                 T.copy(f2_ub, f2_half)
+                 T.copy(f2_half, O2[bb, s0 : s0 + BS, i * BS : (i + 1) * BS])

@@ -1,0 +1,12 @@
+--- repro_v2_dual_l1.py	2026-12-10 11:12:51.131950560 +0800
++++ repro_v2_fixed.py	2026-12-10 11:52:09.143118365 +0800
+@@ -46,6 +46,9 @@
+             src_ub2 = T.alloc_shared([BS, BS], "float32")
+             A_l1 = T.alloc_L1([BS, BS], "float32")
+             D_l1 = T.alloc_L1([BS, BS], "float32")
++            f1 = T.alloc_fragment([BS, BS], "float32")
++            f1_ub = T.alloc_shared([BS, BS], "float32")
++            f1_half = T.alloc_shared([BS, BS], "bfloat16")
+             x_l1 = T.alloc_shared([BS, BS], "float32")
+             y_l1 = T.alloc_shared([BS, BS], "float32")
+             f1 = T.alloc_fragment([BS, BS], "float32")

@@ -1,0 +1,5 @@
+V1_FIXED (same L1, dual write): aicore timeout 507014, two repros (fixed_probe_run.py, 2026-12-10)
+V2_FIXED (dual L1): RUN_OK but WRONG:
+  blocks: [(0.001465, 28.793, 0.000977, 31.8216), (0.001221, 32.4646, 0.001221, 32.5158)]
+  (o1_ratio, o1_maxabs, o2_ratio, o2_maxabs); golden = CPU fp32 GEMM A1@X / A2@Y
+Bisect probes: P1 OK, P2A OK, P2B OK, P2C OK (all RUN_OK)
