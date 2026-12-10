@@ -1,12 +1,41 @@
 # wy_fast_bwd 性能分析复核（audit）
 
-范围：IO 下界核算、三个优化方向（Beta/A 重复读、block 数）、八个失败候选复查。
-全部数字基于交付代码逐 T.copy 独立核算。验收 case：
-B=1, S=32768, H=8, DK=DV=128, chunk=64, 全 fp32（4096 blocks）。
+范围：GM 流量账本、IO 时间估算、测量口径解释（Event/TaskDur/Mix Block Dim）、
+性能差距归因、八个失败候选复查、gk=88 数值契约。全部数字从交付代码逐 T.copy
+推导。验收 case：B=1, S=32768, H=8, DK=DV=128, chunk=64, 全 fp32，
+GRID = B×H×(S/chunk) = 4096 blocks。
 
-## 1. IO 时间估算（区分三个口径）
+## 1. GM 流量账本（逐 kernel 逐 T.copy，per-block 字节）
 
-### 1.1 compulsory IO（每个输入恰好读一次、输出恰好写一次）
+tile 尺寸（fp32）：K/G/dw/dk/dg/V/du/A = 64×64×4B = 16KB；BetaFlat 整 chunk
+= BS×H×4B = 2KB；Msk = 64×64×4B = 16KB；dbeta_flat 一行 = 64×4B = 256B。
+
+| Kernel | 输入读取 | 中间读取 | 中间写入 | 输出写入 | 总流量 |
+|---|---:|---:|---:|---:|---:|
+| k1 | BetaFlat 2048 + K/G/dw 各 32768 = 100352 | 0 | dA_part 16384 | 0 | 116736 |
+| k2 | BetaFlat 2048 + K/G/A/dw/dk/dg 各 32768（A 2 slices）= 198656 | 0 | dbeta_flat 256 | dk2 32768 + dg2 32768 = 65536 | 264448 |
+| v1 | BetaFlat 2048 + V/du 各 32768 + Msk 16384 = 83968 | dA_part 16384 | S_out 16384 | 0 | 116736 |
+| v2 | BetaFlat 2048 + V/A/du 各 32768 = 100352 | dbeta_flat 256 | dbeta_flat 256 | dv 32768 + dbeta 256 = 33024 | 133888 |
+| zda | A 16384 + Msk 16384 = 32768 | S_in 16384 | 0 | dA 16384 | 65536 |
+| **合计/block** | **516096** | **33024** | **16896** | **114944** | **680960** |
+
+× 4096 blocks（1KB=1024B）：
+
+| 类别 | 总量 |
+|---|---:|
+| 输入读取 | 2.114GB |
+| 中间读取 | 0.135GB |
+| 中间写入 | 0.069GB |
+| 输出写入 | 0.471GB |
+| **GM 总流量** | **2.789GB** |
+
+与 Flash r2 账本（697344B×4096=2.856GB）的差异：r2 的 per-block 核算把 dbeta
+scatter 的宽 tile staging 计为 133888B 以外的尾量，本账本按最终代码逐 copy 重算
+为 680960B/block；差异约 2.4%，不影响结论，本账本为当前代码的精确值。
+
+## 2. compulsory IO 与重复/中间分类对账
+
+compulsory IO（每个用户输入恰好读一次、输出恰好写一次）：
 
 | 张量 | 字节 |
 |---|---|
@@ -18,125 +47,101 @@ B=1, S=32768, H=8, DK=DV=128, chunk=64, 全 fp32（4096 blocks）。
 | dk2, dv, dg2 | 3 × 134.2MB |
 | dbeta | 1.05MB |
 
-- 输入合计 = 1007.6MB；输出 = 470.7MB；**compulsory IO = 1.478GB**。
-- **估算时间 = 1478MB / 实测 D2D 带宽（1263GB/s）≈ 1170us**。
-- 口径声明：1263GB/s 是本设备实测的 D2D 大拷贝带宽（256MiB~1GiB r+w，
-  两次独立会话测量一致），**不是硬件规格宣称的绝对带宽上限**；1170us 是
-  "compulsory IO 在该实测带宽下的时间估算"，不是物理定律意义上的不可达值。
-  结论的准确表述：1000us 目标要求有效带宽 ≥1.478TB/s，超出本设备实测 D2D
-  带宽约 17%，在该测量条件下不可达。
+- compulsory IO = 输入 1007.6MB + 输出 470.7MB = **1.478GB**。
+- 对账（compulsory + 各类附加 = 总流量）：
+  - K/G/dw 各被 k1/k2 读 2 次：重复 3×134.2 = 402.6MB
+  - V/du 各被 v1/v2 读 2 次：重复 2×134.2 = 268.4MB
+  - A 被读 5 次（k2 2 + v2 2 + zda 1）：重复 4×67.1 = 268.4MB
+  - Beta 被读 4 次（每次整 chunk 2KB×4096=8.2MB）：重复 ≈31.7MB
+  - Msk（内部常量，非用户输入）：2 次读 = 134.2MB
+  - 中间交接（dA_part 写+读 134.2MB、S_out 写+读 134.2MB、dbeta_flat 读写 ≈2MB）= 0.204GB
+  - dk/dg 各读 1 次：无重复 ✓
+  - 合计：1478.3 + 402.6 + 268.4 + 268.4 + 31.7 + 134.2 + 204 ≈ 2787.6MB ✓
+    与 §1 总流量 2.789GB 一致（1.6MB 差为 Beta/dbeta 尾量的四舍五入）。
 
-### 1.2 当前实现的真实 GM 流量（逐 kernel 逐 T.copy，每 block）
+**重复读取合计 ≈0.95GB（K/G/dw/V/du/A/Beta），中间交接 ≈0.20GB，
+内部常量 Msk ≈0.13GB。**
 
-| kernel | 读 | 写 | 合计 |
-|---|---|---|---|
-| k1 | BetaFlat 2KB + K/G/dw 各 32KB | dA_part 16KB | 114KB |
-| k2 | BetaFlat 2KB + K/G/A/dw/dk/dg 各 32KB（A 2 slices 重读） | dk2/dg2 各 32KB + dbeta_flat 256B | 258KB |
-| v1 | BetaFlat 2KB + V/du 各 32KB + Msk 16KB + dA_part 16KB | S_out 16KB | 114KB |
-| v2 | BetaFlat 2KB + V/A/du 各 32KB + dbeta_flat 256B | dv 32KB + dbeta/dbeta_flat | 130KB |
-| zda | S_in/A/Msk 各 16KB | dA 16KB | 64KB |
+## 3. IO 时间估算与未解释差距
 
-- 合计 680KB/block × 4096 ≈ **2.79GB**（Flash 账本独立核算 697344B×4096=2.856GB，
-  同量级）→ 实测带宽下 **≈2210~2260us**（实现流量的时间估算）。
-- **compulsory（1170us 估算）与实现流量（≈2260us 估算）必须区分**：前者是
-  理论下界，后者是当前六 kernel 架构的流量下限。实测 5872us（per-kernel SUM）
-  是流量下限的 ≈2.6 倍，剩余 ≈3.6ms 是"非流量开销"（见 §3）。
+- **compulsory 估算时间** = 1.478GB / 1263GB/s ≈ **1170us**。
+  口径：1263GB/s 是本设备历史实测 D2D 大拷贝带宽（256MiB~1GiB r+w，
+  两次独立会话一致），**是测量值而非硬件绝对带宽上限**；1170us 是
+  "compulsory IO 在该实测带宽下的估算"，不是物理定律不可达值。准确表述：
+  1000us 目标要求有效带宽 ≥1.478TB/s，超出本设备实测 D2D 带宽约 17%。
+- **实现流量估算时间** = 2.789GB / 1263GB/s ≈ **2209us**。
+- 实测锚点：per-kernel SUM 5893.7us（本轮复测），整链 5994.7us，
+  理想化流量时间 2209us → **未解释差距 ≈3.7ms（相对 SUM）**。
 
-### 1.3 冗余流量构成（实现 vs compulsory 之差 ≈1.31GB）
+### 未解释差距的候选构成（区分证据等级，不可直接相加）
 
-| 项 | 冗余量 | 原因 |
+| 因素 | 证据等级 | 量级/说明 |
 |---|---|---|
-| K/G/dw/du 各被 2 个 kernel 读 | 4×134.2 = 537MB | 六 kernel 拆分，无跨 kernel 缓存 |
-| A 被 5 次读（k2 2 + v2 2 + zda 1） | 4×67.1 = 268MB | A 每 K-slice 重读 + 跨 kernel |
-| Msk 被 v1/zda 各读一次 | 134MB | 常量 mask，无片上驻留 |
-| dA_part/S_out GM 交接写+读 | 268MB | kernel 间握手 |
-| Beta 整 chunk 读（BS×H 而非 BS） | ~40MB | 见 §2 |
+| 小块 GM 访问效率 | 推断（有效带宽 ~80GB/s 仅为实测 D2D 的 6%，msprof Memory 组） | 大量 2KB/16KB 小块搬运达不到大拷贝带宽，方向确定、数值未单独标定 |
+| GM 访问延迟 | 推断（与上项重叠） | 与小块效率同源，不单独加 |
+| 跨核同步等待 | **实测**：AIC wait_ib ≈0.92~1.04us/block（OPPROF 读数） | 与搬运/流水重叠，wall-clock 贡献未单独标定 |
+| Pipeline prologue/epilogue | 推断（块级 prologue 的 beta gather 链与 4D 地址计算在代码中可见） | 计入 per-block 关键路径，未单独标定 |
+| Block 调度固定成本 | 推断 | 未单独标定 |
+| Host 侧调用开销 | 事件口径不含；首 rep 暴露 JIT 分发 | do_bench 口径已排除，不计入 |
 
-## 2. 三个优化方向核查
+- 已排除解释：Cube 算力（cube_ratio 0.03）、带宽饱和（6% 利用率）。
+- **归因边界**：3.7ms 差距只能证明"非理想化带宽时间"，其中 wait_ib ≈1us/block
+  是唯一有 msprof 实测的单项（且与搬运重叠、不能直接 4096×1us 相加）；
+  其余因素均属代码结构推断。此前"per-block 固定开销 0.88us/block"的
+  表述作废——那是两种口径直接相减的结果，无独立证据支持。
 
-### 方向 A：Beta 重复读取
-- 现状：每 kernel 读 `BetaFlat[bb, s0*H:(s0+BS)*H]`（BS×H=512 元素，H=8 时 2KB）
-  再 `T.tile.gather` 取当前 head 的 64 个，实际使用率 1/H。
-- 冗余 2KB × 5 × 4096 = 41MB（总流量 1.5%），非瓶颈。
-- **DSL 层无跨步直读路径**：`T.copy` 的 BufferRegion 只有 (min, extent)，
-  无 stride 语义（tvm/tir/stmt.py：BufferRegion = List[Range]）；gather 链
-  已是 DSL 层面取列的现行做法。底层 DataCopyPad 的 stride 模式未通过
-  tilelang DSL 暴露。
-- 结论：**方向 A 排除**（收益 1.5% 且无 DSL 实现路径；历史同构变体
-  host 常量化实测净负）。
+## 4. 测量口径解释（Event / TaskDur / SUM / 整链）
 
-### 方向 B：A 的重复读取
-- 现状：A 被读 5 次共 335.5MB（compulsory 67.1MB，冗余 268MB 为最大单项）。
-- 削减路径均已实测阻塞：
-  - 直列化省 A 重读（C2/C3）→ workspace-reduction 把直列 UB→L1 transit
-    改成 GM 往返，净 +0.8%/+2.3%（实测）。
-  - 循环不变代码提升（A 装载提出 Pipelined body）→ prologue V→C 交换被
-    pipeline pass 错误版本化（工具链缺陷，历史实测）。
-  - kernel 合并（k2/v2）→ 多 gemm-group 损坏 L0C staging（工具链缺陷）。
-- 结论：**268MB（≈212us 估算）是最大单项冗余，但已知削减路径全被工具链
-  缺陷阻塞**；工具链修复后优先重验。
+| 指标 | 数值 | 统计内容 |
+|---|---:|---|
+| k1 Event 时间 | 1302.8us | torch.npu.Event 对包住单次 k1 调用（链内），含排队与相邻 kernel 的重叠边界 |
+| k1 TaskDur | 1023.5us | msprof op 隔离采集（单算子 launch）的设备侧任务时长 |
+| per-kernel SUM | 5893.7us | 五 kernel 各自 Event 均值之和 |
+| 整链时间 | 5994.7us | 一对 Event 包住五 kernel 整链 |
 
-### 方向 C：Block 数量与固定开销
-- GRID = B×H×(S/chunk) = 4096；设备 20 AI Cores（见 §4），每 kernel
-  ≈4096/20 ≈ 205 waves；msprof 实测每 block 关键路径 4.9~5.5us。
-- Cube 负载极低（cube_ratio 0.03）；per-block 时间与 GM 流量大小几乎解耦
-  （k1 114KB 与 k2 258KB 同为 ~5us/block）→ per-block 固定成本主导。
-- Block 数削减：唯一尝试 C4（2-chunk M=128，4096→2048）编译失败
-  （AutoInsertCrossCoreSync 对共享 UB 源的切片 transit 配对缺陷）。
-- "20 组 CV 核 ≠ block 数上限"：4096 blocks 在 20 核上平铺为 205 waves，
-  调度轮次本身不是瓶颈，per-block 固定成本才是。
+- **Event vs TaskDur**：口径不同。Event 在五 kernel 链中逐 kernel 记录，
+  相邻 kernel 的 launch 排队与尾部重叠计入区间；TaskDur 来自 OPPROF
+  隔离采集（每个 kernel 单独 warm-up/launch 5 次），无链式前后文。
+  k1 差 ≈280us、k2 差 ≈3us 的方向与"k1 链首受 launch 队列影响、k2 中间
+  稳定"一致——但该解释为**推断**（未做逐次 launch trace 验证）。
+- **SUM vs 整链**：差 101us（1.7%）。SUM 的每 kernel Event 各自独立
+  记录，链中 kernel 间缝隙重复计入了部分边界；整链一对事件只计一次
+  边界。此为口径细节差异，未进一步取证。
+- **Mix Block Dim=8**：来自 OPPROF OpBasicInfo.csv 的字段（k1 行：
+  Block Dim=4096、Mix Block Dim=8）。该字段的权威语义**未找到 CANN
+  文档定义，不猜测**；可陈述的事实：当前 kernel 是 C/V 混合（mix）算子
+  类型（Op Type=mix），BlockDim=4096 是总 block 数。Mix Block Dim 与
+  Cube/Vector 任务映射的关系标记为**待验证**。
 
-## 3. 固定开销归因（区分，不可直接相加）
+## 5. 三个优化方向核查（保留上轮结论）
 
-实测锚点：整链 6020us（torch.npu.Event 整链事件口径，新基线 6e086ff7 交付
-复测）；per-kernel SUM 5872us（逐 kernel 事件，r2 三窗口均值 5895us）。
+- **Beta 重复读取**：冗余 31.7MB（总流量 1.1%），`T.copy` BufferRegion 无
+  stride 语义（tvm/tir/stmt.py：List[Range]），DSL 层无跨步直读路径，
+  历史同构变体实测净负 → 排除。
+- **A 重复读取**：冗余 268.4MB（最大单项），三条削减路径（直列化/LICM/
+  kernel 合并）均被工具链缺陷阻塞（实测）→ 工具链修复后优先重验。
+- **Block 数**：4096 blocks / 20 AI Cores ≈205 waves；Cube 负载 3%；
+  2-chunk 拼接（C4）被同步配对缺陷阻塞。
 
-各组成部分（msprof OPPROF k1 TaskDur 1023.5us / BlockDim 4096 / 满频
-1800MHz；PROF 链式 task_time 与事件口径交叉一致）：
+## 6. 八个失败候选复查（同上轮，结论不变）
 
-| 组成 | 证据与量级 | 说明 |
-|---|---|---|
-| GM 搬运（实现流量） | ≈2.79GB / 1263GB/s ≈ 2210~2260us | 实现流量估算，见 §1.2 |
-| 跨核同步等待 | AIC wait_ib ≈0.92~1.04us/block（OPPROF） | 与搬运重叠，不单独加 |
-| Pipeline prologue/epilogue | 块级 prologue（beta gather 链、4D 切片地址计算） | 计入 per-block 固定成本 |
-| per-block 固定成本 | 每 block 关键路径 4.9~5.5us（含上述各项的重叠） | 与流量解耦，主导项 |
-| Host 侧调用开销 | do_bench 口径（设备事件）不含；首 rep 暴露 JIT 分发 | 不计入设备侧时间 |
+2 个算法本质冲突（hf32 精度、混合拆分权衡）排除；6 个工具链缺陷中 4 个
+（直列化×2、双 chunk、全 pipe）工具链修复后值得重验，其余证据充分排除。
+与 Flash r2 的 resume_condition 一致。
 
-- **这些部分存在重叠（跨核等待与搬运并行、prologue 与前一 block 流水），
-  不能直接相加**；每 block 关键路径 4.9~5.5us 是它们的墙钟合成。
-- 归因结论：5872us ≈ 流量下限 2260us + 每 block 固定成本的非重叠部分。
-  per-block 固定成本 ≈ (5872 - 2260)/4096 ≈ 0.88us/block 的非重叠增量，
-  与 msprof 的 wait_ib ≈1us/block 量级吻合——**跨核同步等待是固定成本的
-  主要构成**（推断，依据 OPPROF wait_ib 读数）。
+## 7. gk=88 数值契约
 
-## 4. 设备拓扑证据
+- 2^88 ≈ 3.09e26 < fp32 最大有限值 3.40e38，**fp32 表示不会溢出**。
+- gk=88 是**扩展数值压力输入**，不是典型上游 KDA gate 值域（正常训练中
+  gate 累积量级远小于此；上游无显式 gate 上界源码约束）。
+- 正式 API 契约：**接受任意有限 fp32 输入**（kernel 数值路径对全部 fp32
+  有限域有定义；inf/nan 为诊断性输入，非正式契约）。
+- 测试契约：bnd_dbound（gk=88）为阻塞精度测试，用相对误差口径
+  （逐元素 atol+rtol·|golden| + matched_ratio ≥0.99），不放宽阈值。
+- 大值域绝对误差硬帽（1e-2）仅适用于单位量级输出，对 1e21~1e26 量级
+  输出改用相对口径，此为量级适配而非阈值放宽（已在上轮报告说明）。
 
-- **设备**：Ascend 910B3 单卡（npu-smi：Chip 910B3，HBM 65536MB，OK）。
-- **AI Core 数 = 20**：CANN 9.2.0 平台配置
-  `/home/developer/Ascend/cann-9.2.0/aarch64-linux/data/platform_config/Ascend910B3.ini`
-  的 `[SoCInfo] ai_core_cnt=20`（权威运行时证据）。
-- 修正历史错误：早前分析文档曾写 "Cube=24 Vector=48"——那是 910B2 族系
-  典型值（同目录 `Ascend910B2.ini ai_core_cnt=24`），套用在 910B3 上是
-  统计错误，本版全部改为 20 核口径（waves = 4096/20 ≈ 205）。
-- msprof 调度证据：OpBasicInfo.csv（k1）TaskDur 1023.5us / BlockDim 4096 /
-  Mix Block Dim 8 / Current Freq 1800MHz（满频）；每 block ≈ 1023.5/205 ≈ 5.0us
-  与"4.9~5.5us/block"一致。
-- "20 组 CV 核"即 20 AI Cores（每 core 一组 Cube+Vector），与 20 核口径
-  是同一事实的两种说法。
+## 8. 设备拓扑证据（不变）
 
-## 5. 八个失败候选复查
-
-| # | 候选 | 失败原因 | 算法 or 工具链 | 可否绕开 | 实验充分性 | 值得重验？ |
-|---|---|---|---|---|---|---|
-| 1 | r2-C1 use_hf32 | 精度失败（dA ratio 0.92，5 层链式 gemm 放大 tf32 尾数误差） | 算法（与 fp32 门禁结构性冲突） | 无 | 充分 | **否** |
-| 2 | r2-C2 k2 直列化 | +0.8% 无收益（精度过） | 工具链（直列 transit 被 workspace-reduction GM 化） | 无 | 充分 | 工具链修复后**可重验** |
-| 3 | r2-C3 k1/v1 直列化 | +2.3%（k1 +5.8%） | 同上 | 无 | 充分 | 同上 |
-| 4 | r2-C4 双 chunk M=128 | 编译失败 | 工具链（CV emitter 切片 transit 配对缺陷） | 3 轮修复均失败 | 充分 | 工具链修复后**可重验** |
-| 5 | r1-V2 单 kernel 全 pipe | 编译失败（FlagID 静态分配上限） | 工具链（TPush.hpp 断言） | 站点数不可减 | 充分 | **否** |
-| 6 | r1-V3 双 kernel 全 pipe | 精度失败（pipe 循环内 CV 竞态） | 工具链（运行时竞态） | 无 | 充分 | 工具链修复后**可重验** |
-| 7 | r1-V4 混合拆分 | +3.7% 回滚 | 架构（边界同步+S_mid 往返 > 收益） | 收益上界已实测标定 | 充分 | **否** |
-| 8 | r1-C4/C4c 双 chunk（serial 外层） | 编译/精度失败 | 工具链（serial V→C 陷阱） | 随 r2-C4 一并等修复 | 充分 | 随 #4 重验 |
-
-2 个是算法本质冲突，6 个是工具链缺陷；4 个在工具链修复后值得重验，
-其余 4 个证据充分排除。与 Flash r2 的 resume_condition（workspace-reduction
-直列 transit / CV emitter 切片配对 / 多 Pipelined body）一致。
+CANN 9.2.0 `Ascend910B3.ini` `[SoCInfo] ai_core_cnt=20`；npu-smi 单卡
+910B3（HBM 64GB）；msprof OpBasicInfo BlockDim=4096、1800MHz 满频。

@@ -225,10 +225,16 @@ def _run_level2(B, S, H, DK, DV, chunk, seed, scale):
     S_up = torch.triu(S_mat, diagonal=1)
     diff_pred = -torch.tril(A_inv.transpose(-1, -2) @ S_up @ A_inv.transpose(-1, -2), diagonal=-1)
     ok &= _report("dA diff vs -tril(A^T triu(S) A^T)", tril_diff, diff_pred)
+    # DIRECT comparison: autograd gradient itself (no hand formula) restricted
+    # to the strict lower triangle vs. the kernel dA output
+    g_raw_tril = torch.tril(g_Araw, diagonal=-1)
+    direct_diff = g_raw_tril - dA
+    ok &= _report("dA direct: tril(dL/dA_raw) - kernel dA == triu-term", direct_diff, diff_pred)
     print(
-        f"  [dA vs dL/dA_raw summary] kernel_dA max_abs={dA.abs().max().item():.3e}; "
-        f"diff max_abs={tril_diff.abs().max().item():.3e} "
-        f"(rel-to-Arawgrad={tril_diff.abs().max().item() / (g_Araw.abs().max().item() + 1e-30):.3e})"
+        f"  [dA direct comparison] kernel_dA max_abs={dA.abs().max().item():.3e}; "
+        f"autograd tril(dL/dA_raw) max_abs={g_raw_tril.abs().max().item():.3e}; "
+        f"direct diff max_abs={direct_diff.abs().max().item():.3e} "
+        f"(rel-to-grad={direct_diff.abs().max().item() / (g_raw_tril.abs().max().item() + 1e-30):.3e})"
     )
     return ok
 

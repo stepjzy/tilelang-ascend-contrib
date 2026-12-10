@@ -428,6 +428,21 @@ def _l2_h_zero():
     wy_fast_bwd(*[t.npu() for t in ins], chunk_size=64)
 
 
+def _l2_s_zero():
+    # raw construction: S=0 breaks the real-A builder view, so the wrapper
+    # must reject S before anything else (S >= 1 check only)
+    k = torch.randn(1, 0, 2, 64).npu()
+    v = torch.randn(1, 0, 2, 64).npu()
+    beta = torch.rand(1, 0, 2).npu()
+    gk = torch.randn(1, 0, 2, 64).npu()
+    A = torch.randn(1, 0, 2, 64).npu()
+    dw = torch.randn(1, 0, 2, 64).npu()
+    du = torch.randn(1, 0, 2, 64).npu()
+    dk = torch.randn(1, 0, 2, 64).npu()
+    dg = torch.randn(1, 0, 2, 64).npu()
+    wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64)
+
+
 def _cross_device():
     """dg stays on CPU while everything else is on NPU -> device check rejects."""
     ins = _make_inputs(1, 128, 2, 64, 64, 64)
@@ -507,6 +522,7 @@ L2_CASES = [
     ("l2_cross_device", _cross_device, ["D-EXC-SHAPE"], "device"),
     ("l2_all_cpu", _l2_all_cpu, ["D-EXC-SHAPE"], "NPU device"),
     ("l2_b_zero", _l2_b_zero, ["D-EXC-SHAPE"], "B must be >= 1"),
+    ("l2_s_zero", _l2_s_zero, ["D-EXC-SHAPE"], "S must be >= 1"),
     ("l2_h_zero", _l2_h_zero, ["D-EXC-SHAPE"], "H must be >= 1"),
 ]
 
@@ -555,7 +571,9 @@ def _boundary_case(name, mutate, scale=1.0, shift=0.0):
 
 # Boundary 用例分类：
 # - bnd_zero / bnd_dbound 属于正式支持域（0 与 gk=88 都是合法有限 fp32 值，
-#   2^88≈3.09e26 远小于 fp32 最大有限值 3.40e38，可表示）-> 阻塞判定
+#   2^88≈3.09e26 远小于 fp32 最大有限值 3.40e38，可表示）-> 阻塞判定。
+#   gk=88 是扩展数值压力输入（非典型上游 gate 值域），API 契约接受任意
+#   有限 fp32 输入，故按相对误差口径做阻塞精度验证。
 # - bnd_inf / bnd_nan 为诊断性输入：正式输入契约要求有限 fp32 值，
 #   inf/nan 不在正式契约内 -> 非阻塞记录（WARN），不统计为正式通过
 BOUNDARY_CASES = [
