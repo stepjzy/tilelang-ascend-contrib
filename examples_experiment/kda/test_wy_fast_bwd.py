@@ -294,13 +294,44 @@ def _l2_bad(kwargs, chunk_size):
     wy_fast_bwd(*[t.npu() for t in ins], chunk_size=chunk_size)
 
 
+def _l2_raw(mutate, chunk_size=64, to_npu=True):
+    """先用合法 shape 构造 9 输入，再 mutate 出一个非法输入。"""
+    ins = list(_make_inputs(1, 128, 2, 64, 64, 64))
+    mutate(ins)
+    args = [t.npu() if to_npu else t for t in ins]
+    wy_fast_bwd(*args, chunk_size=chunk_size)
+
+
 L2_CASES = [
     ("l2_dtype_fp16", _l2_dtype_fp16, ["D-EXC-DTYPE"]),
     ("l2_s_not_div", lambda: _l2_bad((1, 100, 2, 64, 64, 64), 64), ["D-EXC-SHAPE"]),
     ("l2_dk_not_supported", lambda: _l2_bad((1, 128, 2, 100, 64, 64), 64), ["D-EXC-SHAPE"]),
     ("l2_chunk16", lambda: _l2_bad((1, 128, 2, 64, 64, 16), 16), ["D-EXC-SHAPE"]),
     ("l2_a_lastdim_mismatch", lambda: _l2_bad((1, 128, 2, 64, 64, 32), 64), ["D-EXC-SHAPE"]),
+    ("l2_v_shape_mismatch", lambda: _l2_raw(lambda ins: ins.__setitem__(1, torch.randn(1, 128, 2, 32))), ["D-EXC-SHAPE"]),
+    ("l2_beta_shape_mismatch", lambda: _l2_raw(lambda ins: ins.__setitem__(2, torch.randn(1, 128, 3))), ["D-EXC-SHAPE"]),
+    ("l2_gk_shape_mismatch", lambda: _l2_raw(lambda ins: ins.__setitem__(3, torch.randn(1, 128, 2, 32))), ["D-EXC-SHAPE"]),
+    ("l2_dw_shape_mismatch", lambda: _l2_raw(lambda ins: ins.__setitem__(5, torch.randn(1, 128, 2, 32))), ["D-EXC-SHAPE"]),
+    ("l2_du_shape_mismatch", lambda: _l2_raw(lambda ins: ins.__setitem__(6, torch.randn(1, 128, 2, 32))), ["D-EXC-SHAPE"]),
+    ("l2_dk_shape_mismatch", lambda: _l2_raw(lambda ins: ins.__setitem__(7, torch.randn(1, 128, 2, 32))), ["D-EXC-SHAPE"]),
+    ("l2_dg_shape_mismatch", lambda: _l2_raw(lambda ins: ins.__setitem__(8, torch.randn(1, 128, 2, 32))), ["D-EXC-SHAPE"]),
+    ("l2_dv_unsupported", lambda: _l2_bad((1, 128, 2, 64, 48, 64), 64), ["D-EXC-SHAPE"]),
+    ("l2_batch_mismatch", lambda: _l2_raw(lambda ins: ins.__setitem__(1, torch.randn(2, 128, 2, 64))), ["D-EXC-SHAPE"]),
+    ("l2_seq_mismatch", lambda: _l2_raw(lambda ins: ins.__setitem__(4, torch.randn(1, 256, 2, 64))), ["D-EXC-SHAPE"]),
+    ("l2_head_mismatch", lambda: _l2_raw(lambda ins: ins.__setitem__(4, torch.randn(1, 128, 3, 64))), ["D-EXC-SHAPE"]),
+    ("l2_beta_ndim", lambda: _l2_raw(lambda ins: ins.__setitem__(2, torch.randn(1, 128, 2, 1))), ["D-EXC-SHAPE"]),
+    ("l2_noncontiguous", lambda: _l2_raw(lambda ins: ins.__setitem__(1, torch.randn(1, 128, 2, 64).transpose(-1, -2))), ["D-EXC-SHAPE"]),
 ]
+
+
+def _cross_device():
+    """dg stays on CPU while everything else is on NPU -> device check rejects."""
+    ins = _make_inputs(1, 128, 2, 64, 64, 64)
+    args = [t.npu() for t in ins[:-1]] + [ins[-1]]
+    wy_fast_bwd(*args, chunk_size=64)
+
+
+L2_CASES.append(("l2_cross_device", _cross_device, ["D-EXC-SHAPE"]))
 
 
 def test_wy_fast_bwd_l2():
@@ -335,8 +366,12 @@ def _boundary_case(name, mutate, scale=1.0, shift=0.0):
     return out, ref
 
 
+# Boundary 用例分类：
+# - bnd_zero 属于正式支持域（零是合法 fp32 有限值）-> 阻塞判定（计入 assert）
+# - bnd_inf / bnd_nan / bnd_dbound 为诊断性输入（inf/nan 与 |2^gk| 超 fp32
+#   可表示范围不在正式输入契约内）-> 非阻塞记录（WARN），不统计为正式通过
 BOUNDARY_CASES = [
-    ("bnd_zero", lambda ins: None, ["D-SPECIAL-ZERO"]),  # 见 runner 内清零
+    ("bnd_zero", lambda ins: None, ["D-SPECIAL-ZERO"], True),  # blocking
     (
         "bnd_inf",
         lambda ins: (
@@ -345,6 +380,7 @@ BOUNDARY_CASES = [
             ins[6].__setitem__((0, 2, 0, 2), float("inf")),
         ),
         ["D-SPECIAL-INF"],
+        False,  # diagnostic
     ),
     (
         "bnd_nan",
@@ -353,19 +389,28 @@ BOUNDARY_CASES = [
             ins[7].__setitem__((0, 1, 0, 4), float("nan")),
         ),
         ["D-SPECIAL-NAN"],
+        False,  # diagnostic
     ),
-    ("bnd_dbound", lambda ins: (ins[3].__setitem__((slice(None), slice(None), slice(None), 0), 88.0),), ["D-SPECIAL-DBOUND"]),
+    (
+        "bnd_dbound",
+        lambda ins: (ins[3].__setitem__((slice(None), slice(None), slice(None), 0), 88.0),),
+        ["D-SPECIAL-DBOUND"],
+        False,  # diagnostic: 2^88 exceeds the fp32 range, golden magnitude 1e21~1e26
+    ),
 ]
 
 
 def test_wy_fast_bwd_boundary():
-    """Boundary 特殊值（合法输入）：按精度验收标准比对（与 L0/L1 同套 fp32 阈值）。
+    """Boundary 特殊值：正式支持域（bnd_zero）阻塞判定，诊断性输入非阻塞。
 
-    精度过 = [BOUNDARY_PASS]，精度不过/异常 = [BOUNDARY_WARN]；非阻塞。
+    精度过 = [BOUNDARY_PASS]，精度不过/异常 = [BOUNDARY_WARN]。
     gk=88 时 2^gk≈3e26，golden 量级 1e21~1e26 超过 1e-2 绝对误差帽，
-    预期 WARN（门禁尺度限制，非实现缺陷）。"""
+    预期 WARN（门禁尺度限制，非实现缺陷）。
+    """
+    blocking_ok = True
 
-    def _run(name, tags, mutate):
+    def _run(name, tags, mutate, blocking):
+        nonlocal blocking_ok
         try:
             if name == "bnd_zero":
                 out, ref = _boundary_case(name, lambda ins: None, scale=0.0, shift=0.0)
@@ -377,11 +422,16 @@ def test_wy_fast_bwd_boundary():
                 tag = "PASS" if passed else "WARN"
                 print(f"[BOUNDARY_{tag}] boundary:{name} out={out_name} matched_ratio={ratio:.4f} max_abs={max_abs:.3e}")
                 ok = ok and passed
+            if blocking:
+                blocking_ok = blocking_ok and ok
         except Exception as e:  # noqa: BLE001
             print(f"[BOUNDARY_WARN] boundary:{name} exception: {e}")
+            if blocking:
+                blocking_ok = False
 
-    for name, mutate, tags in BOUNDARY_CASES:
-        _run(name, tags, mutate)
+    for name, mutate, tags, blocking in BOUNDARY_CASES:
+        _run(name, tags, mutate, blocking)
+    assert blocking_ok, "Boundary blocking case (bnd_zero) failed"
 
 
 # ========== 主函数：--level 分发 + 退出码 ==========
