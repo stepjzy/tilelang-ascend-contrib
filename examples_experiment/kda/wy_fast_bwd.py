@@ -604,12 +604,20 @@ def _validate_inputs(k, v, beta, gk, A, dw, du, dk, dg, chunk_size):
         if t.dtype != torch.float32:
             raise ValueError(f"{name}: expected float32, got {t.dtype}")
     dev = k.device
+    if dev.type != "npu":
+        raise ValueError(f"k: expected an NPU device, got device {dev}; CPU tensors are not supported")
     for name, t in tensors.items():
         if t.device != dev:
             raise ValueError(f"{name}: expected device {dev}, got {t.device}")
         if not t.is_contiguous():
             raise ValueError(f"{name}: must be contiguous, got strides {t.stride()}")
     B, S, H = k.shape[:3]
+    if B < 1:
+        raise ValueError(f"B must be >= 1, got {B}")
+    if S < 1:
+        raise ValueError(f"S must be >= 1, got {S}")
+    if H < 1:
+        raise ValueError(f"H must be >= 1, got {H}")
     for name, t in (("v", v), ("beta", beta), ("A", A), ("du", du)):
         if tuple(t.shape[:3]) != (B, S, H):
             raise ValueError(f"{name}: expected leading dims (B,S,H)=({B},{S},{H}), got {tuple(t.shape)}")
