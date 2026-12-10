@@ -1,0 +1,8 @@
+[W1210 17:33:34.008183452 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+[W1210 17:33:39.809334203 NPUCachingAllocator.cpp:198] Warning: The current CANN and Soc Version require processing for 32 padding size, with memory allocation. (function operator())
+CASE=one_copy_reuse
+A1_equals_A2=False
+INPUT_SHAPES=torch.Size([1, 64, 64]), torch.Size([1, 64, 64])
+O1: PASS=False, ratio=0.000000, max_abs=29.62340164, finite=True
+O2: PASS=False, ratio=0.000244, max_abs=35.09620667, finite=True
+FINAL_RESULT=FAIL
