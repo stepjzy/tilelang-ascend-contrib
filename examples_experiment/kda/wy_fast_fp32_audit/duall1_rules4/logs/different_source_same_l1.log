@@ -1,0 +1,36 @@
+[W1210 22:26:36.194808387 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+[W1210 22:26:39.516091633 NPUCachingAllocator.cpp:198] Warning: The current CANN and Soc Version require processing for 32 padding size, with memory allocation. (function operator())
+Traceback (most recent call last):
+  File "/mnt/workspace/tilelang-ascend/examples_experiment/kda/wy_fast_fp32_audit/duall1_rules4/scripts/test_copy_rule.py", line 62, in <module>
+    main()
+  File "/mnt/workspace/tilelang-ascend/examples_experiment/kda/wy_fast_fp32_audit/duall1_rules4/scripts/test_copy_rule.py", line 44, in main
+    torch.npu.synchronize()
+  File "/home/developer/.local/lib/python3.12/site-packages/torch_npu/npu/utils.py", line 75, in synchronize
+    return torch_npu._C._npu_synchronize()
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: npuSynchronizeDevice:../torch_npu/csrc/core/npu/NPUStream.cpp:663 NPU function error: AclrtSynchronizeDeviceWithTimeout, error code is 507014
+[ERROR] 2026-12-10-22:36:11 (PID:1704312, Device:0, RankID:-1) ERR00100 PTA call acl api failed
+[Error]: The aicore execution times out. 
+        Rectify the fault based on the error information in the ascend log.
+EZ9999: Internal error!
+EZ9999[PID: 1704312] 2026-12-10-22:36:11.070.612 (EZ9999):  An error occurs on the device(chipId:4, dieId:0), the serial number is 95, the error is fftsplus aicore error, core id is 11, error code = 0, dump info: pc start: 0x12c041400000, current: 0x12c0414005a0, vec error info: 0, mte error info: 0xfd0000002a, ifu error info: 0xd74a642a1880, ccu error info: 0xe5b548a81a1a6927, cube error info: 0, biu error info: 0, aic error mask: 0x6500020bd00028c, para base: 0x12c100000080, aic cond: 0.
+The extend info: errcode:(0, 0, 0) errorStr: timeout or trap error. fixp_error0 info: 0x2a, fixp_error1 info: 0xfd, fsmId:0, tslot:2, thread:0, ctxid:0, blk:1, sublk:0, subErrType:4.
+For details, see the troubleshooting document on the Ascend official website. Search for the keyword "AI Core Error".[FUNC:PrintCoreInfo][FILE:device_error_core_proc.cc][LINE:1227]
+TraceBack (most recent call last):
+       An error occurred in the kernel task, retCode=0x25, [aicore timeout].[FUNC:PreCheckTaskErr][FILE:davinci_kernel_task.cc][LINE:1030]
+       rtDeviceSynchronizeWithTimeout execution failed, reason=aicore timeout[FUNC:FuncErrorReason][FILE:error_message_manage.cc][LINE:76]
+
+[W1210 22:36:11.119590242 NPUStream.cpp:683] Warning: NPU warning, error code is 507014[Error]: 
+[Error]: The aicore execution times out. 
+        Rectify the fault based on the error information in the ascend log.
+EE9999: Internal error!
+EE9999[PID: 1704312] 2026-12-10-22:36:11.075.520 (EE9999):  rtDeviceSynchronizeWithTimeout execution failed, reason=aicore timeout[FUNC:FuncErrorReason][FILE:error_message_manage.cc][LINE:76]
+TraceBack (most recent call last):
+ (function npuSynchronizeUsedDevices)
+[W1210 22:36:11.120496004 NPUStream.cpp:665] Warning: NPU warning, error code is 507014[Error]: 
+[Error]: The aicore execution times out. 
+        Rectify the fault based on the error information in the ascend log.
+EE9999: Internal error!
+EE9999[PID: 1704312] 2026-12-10-22:36:11.076.452 (EE9999):  rtDeviceSynchronizeWithTimeout execution failed, reason=aicore timeout[FUNC:FuncErrorReason][FILE:error_message_manage.cc][LINE:76]
+TraceBack (most recent call last):
+ (function npuSynchronizeDevice)

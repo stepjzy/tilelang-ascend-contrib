@@ -1,0 +1,12 @@
+[W1210 22:15:15.940618113 FunctionLoader.cpp:48] Warning: LD_PRELOAD detected, FunctionLoader prefers RTLD_DEFAULT for symbol resolution. (function operator())
+[W1210 22:15:19.317295668 NPUCachingAllocator.cpp:198] Warning: The current CANN and Soc Version require processing for 32 padding size, with memory allocation. (function operator())
+case=baseline rep=0 w: ratio=1.000000 max_abs=1.907349e-06 finite=True pass=True
+case=baseline rep=0 u: ratio=1.000000 max_abs=0.000000e+00 finite=True pass=True
+case=baseline rep=0 kg: ratio=1.000000 max_abs=0.000000e+00 finite=True pass=True
+case=baseline rep=1 w: ratio=1.000000 max_abs=1.907349e-06 finite=True pass=True
+case=baseline rep=1 u: ratio=1.000000 max_abs=0.000000e+00 finite=True pass=True
+case=baseline rep=1 kg: ratio=1.000000 max_abs=0.000000e+00 finite=True pass=True
+case=baseline rep=2 w: ratio=1.000000 max_abs=1.907349e-06 finite=True pass=True
+case=baseline rep=2 u: ratio=1.000000 max_abs=0.000000e+00 finite=True pass=True
+case=baseline rep=2 kg: ratio=1.000000 max_abs=0.000000e+00 finite=True pass=True
+FINAL=PASS
