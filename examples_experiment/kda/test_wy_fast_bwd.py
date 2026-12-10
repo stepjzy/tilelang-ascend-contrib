@@ -572,8 +572,12 @@ def _boundary_case(name, mutate, scale=1.0, shift=0.0):
 # Boundary 用例分类：
 # - bnd_zero / bnd_dbound 属于正式支持域（0 与 gk=88 都是合法有限 fp32 值，
 #   2^88≈3.09e26 远小于 fp32 最大有限值 3.40e38，可表示）-> 阻塞判定。
-#   gk=88 是扩展数值压力输入（非典型上游 gate 值域），API 契约接受任意
-#   有限 fp32 输入，故按相对误差口径做阻塞精度验证。
+#   gk=88 是扩展数值压力测试点，不是典型上游 KDA gate 值域（正常训练中
+#   gate 累积量级远小于此；上游无显式 gate 上界源码约束）。数值保证的
+#   源码边界：kernel 以 exp(gk*ln2) 计算 2^gk（见 wy_fast_bwd.py），fp32
+#   exp 在 gk*ln2 >~ 88.72（即 gk >~ 128）时上溢为 inf；gk=88 在边界内。
+#   接口层接受任意有限 fp32 输入；输入有限但 gk>~128 或中间乘积超出
+#   fp32 范围时的行为不在数值保证内（GIGO 域）。
 # - bnd_inf / bnd_nan 为诊断性输入：正式输入契约要求有限 fp32 值，
 #   inf/nan 不在正式契约内 -> 非阻塞记录（WARN），不统计为正式通过
 BOUNDARY_CASES = [
