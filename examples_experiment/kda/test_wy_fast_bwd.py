@@ -132,11 +132,14 @@ _OUT_NAMES = ("dA", "dk2", "dv", "dbeta", "dg2")
 
 def _run_l0_case(name, B, S, H, DK, DV, chunk_size):
     torch.manual_seed(0)
-    k = torch.randn(B, S, H, DK)
+    k_raw = torch.randn(B, S, H, DK)
+    k = k_raw / (k_raw.norm(dim=-1, keepdim=True) + 1e-6)
     v = torch.randn(B, S, H, DV)
-    beta = torch.randn(B, S, H)
-    gk = torch.randn(B, S, H, DK)
-    A = torch.randn(B, S, H, chunk_size)
+    beta = torch.rand(B, S, H) * 0.1
+    # monotonic-decreasing gate inside each chunk (real forward cumsum shape)
+    g = torch.rand(B, S, H, DK) * 0.25
+    gk = -torch.cumsum(g.view(B, S // chunk_size, chunk_size, H, DK), dim=2).view(B, S, H, DK)
+    A = _make_real_A(k, beta, gk, chunk_size)
     dw = torch.randn(B, S, H, DK)
     du = torch.randn(B, S, H, DV)
     dk = torch.randn(B, S, H, DK)
@@ -193,16 +196,61 @@ COVERAGE_CATEGORY = "Fusion"
 #   PRIME → H=5（质数 head）；EDGE → 单 chunk + H=1 + DK=32（GRID=1 退化）。
 
 
+def _make_real_A(k, beta, gk, chunk_size):
+    """Construct the real forward A per chunk per head.
+
+    Forward definition:
+      A_raw = strict_tril(beta_i * sum_d k_id * k_jd * 2^(gk_id - gk_jd))
+      A     = (I + A_raw)^{-1}
+    Computed in fp64 (inverse reference) and cast to fp32 to feed both the
+    kernel and the golden. beta stays positive (sigmoid semantics), keeping
+    I + A_raw well-conditioned. When k/beta/gk are all zero, A is exactly
+    the identity matrix, matching the zero-input forward.
+    """
+    B, S, H = k.shape[:3]
+    DK = k.shape[-1]
+    C = S // chunk_size
+    BS = chunk_size
+    kc = k.double().view(B, C, BS, H, DK).permute(0, 3, 1, 2, 4)  # B,H,C,BS,DK
+    bc = beta.double().view(B, C, BS, H).permute(0, 3, 1, 2)  # B,H,C,BS
+    gc = gk.double().view(B, C, BS, H, DK).permute(0, 3, 1, 2, 4)
+    A_raw = (kc * torch.exp2(gc)) @ (kc * torch.exp2(-gc)).transpose(-1, -2)
+    row = torch.arange(BS)
+    mask = (row[:, None] > row[None, :]).to(torch.float64)
+    A_raw = A_raw * bc.unsqueeze(-1) * mask
+    eye = torch.eye(BS, dtype=torch.float64)
+    A = torch.linalg.inv(eye + A_raw)
+    A = A.permute(0, 2, 3, 1, 4).reshape(B, S, H, BS).contiguous().float()
+    return A
+
+
 def _make_inputs(B, S, H, DK, DV, chunk_size, *, seed=0, scale=1.0, shift=0.0, dkdg_scale=1.0, dkdg_shift=0.0):
-    """CPU 侧构造 9 输入（randn × scale + shift），一次 H2D。"""
+    """CPU 侧构造 9 输入（randn × scale + shift），一次 H2D。
+
+    beta 用正域随机（sigmoid 语义 ∈ (0,1)）；gk 按真实 gate 语义构造为
+    chunk 内单调递减（正向累积语义），保证 2^(gk_i-gk_j) <= 1（i>j），
+    使 I+A_raw 良态；A 按真实前向公式从 k/beta/gk 构造（见 _make_real_A），
+    golden 与 kernel 输入完全一致。
+    """
     gen = torch.Generator().manual_seed(seed)
     mk = lambda *s: torch.randn(*s, generator=gen, dtype=torch.float32) * scale + shift  # noqa: E731
+    # row-normalized keys and a small positive beta keep ||A_raw|| < 1 so that
+    # (I + A_raw)^{-1} stays well-conditioned
+    k_raw = mk(B, S, H, DK)
+    k = (k_raw / (k_raw.norm(dim=-1, keepdim=True) + 1e-6)) * scale
+    v = mk(B, S, H, DV)
+    beta = torch.rand(B, S, H, generator=gen) * 0.1 * scale
+    # monotonic-decreasing gate inside each chunk (real forward cumsum shape)
+    g = torch.rand(B, S, H, DK, generator=gen) * 0.25
+    gk_inner = -torch.cumsum(g.view(B, S // chunk_size, chunk_size, H, DK), dim=2)
+    gk = gk_inner.view(B, S, H, DK)
+    A = _make_real_A(k, beta, gk, chunk_size)
     return (
-        mk(B, S, H, DK),
-        mk(B, S, H, DV),
-        mk(B, S, H),
-        mk(B, S, H, DK),
-        mk(B, S, H, chunk_size),
+        k,
+        v,
+        beta,
+        gk,
+        A,
         mk(B, S, H, DK),
         mk(B, S, H, DV),
         mk(B, S, H, DK) * dkdg_scale + dkdg_shift,
@@ -282,41 +330,224 @@ def test_wy_fast_bwd_l1():
     assert ok, "L1 precision gate failed"
 
 
-# (name, fn, tags)——fn 构造非法输入并调用算子，期望被拒绝
+# (name, fn, tags, expect_substr)——fn 构造非法输入并调用算子，期望被 host 侧
+# ValueError 拒绝，且错误信息必须包含 expect_substr（对应输入名或错误类别），
+# 防止被底层无关 ValueError 意外满足。
 def _l2_dtype_fp16():
     ins = _make_inputs(1, 128, 2, 64, 64, 64)  # 构造合法 fp32 输入
     half_ins = [t.half().npu() for t in ins]  # CPU 侧转 fp16 再上板（非法 dtype）
     wy_fast_bwd(*half_ins, chunk_size=64)
 
 
-def _l2_bad(kwargs, chunk_size):
-    ins = _make_inputs(*kwargs)
-    wy_fast_bwd(*[t.npu() for t in ins], chunk_size=chunk_size)
+def _l2_s_not_div():
+    # raw construction: S=100 is not chunk-divisible, so the real-A builder
+    # cannot run; the wrapper must reject S before anything else
+    k = torch.randn(1, 100, 2, 64).npu()
+    v = torch.randn(1, 100, 2, 64).npu()
+    beta = torch.rand(1, 100, 2).npu()
+    gk = torch.randn(1, 100, 2, 64).npu()
+    A = torch.randn(1, 100, 2, 64).npu()
+    dw = torch.randn(1, 100, 2, 64).npu()
+    du = torch.randn(1, 100, 2, 64).npu()
+    dk = torch.randn(1, 100, 2, 64).npu()
+    dg = torch.randn(1, 100, 2, 64).npu()
+    wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64)
+
+
+def _l2_dk_not_supported():
+    # raw construction: DK=100 fails the real-A builder view as well
+    k = torch.randn(1, 128, 2, 100).npu()
+    v = torch.randn(1, 128, 2, 64).npu()
+    beta = torch.rand(1, 128, 2).npu()
+    gk = torch.randn(1, 128, 2, 100).npu()
+    A = torch.randn(1, 128, 2, 64).npu()
+    dw = torch.randn(1, 128, 2, 100).npu()
+    du = torch.randn(1, 128, 2, 64).npu()
+    dk = torch.randn(1, 128, 2, 100).npu()
+    dg = torch.randn(1, 128, 2, 100).npu()
+    wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64)
+
+
+def _l2_dv_unsupported():
+    # raw construction: DV=48 fails the real-A builder view as well
+    k = torch.randn(1, 128, 2, 64).npu()
+    v = torch.randn(1, 128, 2, 48).npu()
+    beta = torch.rand(1, 128, 2).npu()
+    gk = torch.randn(1, 128, 2, 64).npu()
+    A = torch.randn(1, 128, 2, 64).npu()
+    dw = torch.randn(1, 128, 2, 64).npu()
+    du = torch.randn(1, 128, 2, 48).npu()
+    dk = torch.randn(1, 128, 2, 64).npu()
+    dg = torch.randn(1, 128, 2, 64).npu()
+    wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64)
+
+
+def _l2_chunk16():
+    # raw construction: chunk_size=16 is outside the contract, so construct
+    # with a valid shape and pass the invalid chunk to the wrapper
+    k = torch.randn(1, 128, 2, 64).npu()
+    v = torch.randn(1, 128, 2, 64).npu()
+    beta = torch.rand(1, 128, 2).npu()
+    gk = torch.randn(1, 128, 2, 64).npu()
+    A = torch.randn(1, 128, 2, 16).npu()
+    dw = torch.randn(1, 128, 2, 64).npu()
+    du = torch.randn(1, 128, 2, 64).npu()
+    dk = torch.randn(1, 128, 2, 64).npu()
+    dg = torch.randn(1, 128, 2, 64).npu()
+    wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=16)
+
+
+def _l2_a_lastdim_mismatch():
+    # raw construction: A last dim != chunk_size; the wrapper must reject A
+    ins = list(_make_inputs(1, 128, 2, 64, 64, 64))
+    ins[4] = torch.randn(1, 128, 2, 32)
+    wy_fast_bwd(*[t.npu() for t in ins], chunk_size=64)
+
+
+def _l2_raw(mutate, chunk_size=64, to_npu=True):
+    """先用合法 shape 构造 9 输入，再 mutate 出一个非法输入。"""
+    ins = list(_make_inputs(1, 128, 2, 64, 64, 64))
+    mutate(ins)
+    args = [t.npu() if to_npu else t for t in ins]
+    wy_fast_bwd(*args, chunk_size=chunk_size)
+
+
+def _l2_all_cpu():
+    """All nine inputs on CPU -> the NPU device check must reject."""
+    ins = _make_inputs(1, 128, 2, 64, 64, 64)
+    wy_fast_bwd(*ins, chunk_size=64)
+
+
+def _l2_b_zero():
+    ins = _make_inputs(0, 128, 2, 64, 64, 64)
+    wy_fast_bwd(*[t.npu() for t in ins], chunk_size=64)
+
+
+def _l2_h_zero():
+    ins = _make_inputs(1, 128, 0, 64, 64, 64)
+    wy_fast_bwd(*[t.npu() for t in ins], chunk_size=64)
+
+
+def _l2_s_zero():
+    # raw construction: S=0 breaks the real-A builder view, so the wrapper
+    # must reject S before anything else (S >= 1 check only)
+    k = torch.randn(1, 0, 2, 64).npu()
+    v = torch.randn(1, 0, 2, 64).npu()
+    beta = torch.rand(1, 0, 2).npu()
+    gk = torch.randn(1, 0, 2, 64).npu()
+    A = torch.randn(1, 0, 2, 64).npu()
+    dw = torch.randn(1, 0, 2, 64).npu()
+    du = torch.randn(1, 0, 2, 64).npu()
+    dk = torch.randn(1, 0, 2, 64).npu()
+    dg = torch.randn(1, 0, 2, 64).npu()
+    wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64)
+
+
+def _cross_device():
+    """dg stays on CPU while everything else is on NPU -> device check rejects."""
+    ins = _make_inputs(1, 128, 2, 64, 64, 64)
+    args = [t.npu() for t in ins[:-1]] + [ins[-1]]
+    wy_fast_bwd(*args, chunk_size=64)
 
 
 L2_CASES = [
-    ("l2_dtype_fp16", _l2_dtype_fp16, ["D-EXC-DTYPE"]),
-    ("l2_s_not_div", lambda: _l2_bad((1, 100, 2, 64, 64, 64), 64), ["D-EXC-SHAPE"]),
-    ("l2_dk_not_supported", lambda: _l2_bad((1, 128, 2, 100, 64, 64), 64), ["D-EXC-SHAPE"]),
-    ("l2_chunk16", lambda: _l2_bad((1, 128, 2, 64, 64, 16), 16), ["D-EXC-SHAPE"]),
-    ("l2_a_lastdim_mismatch", lambda: _l2_bad((1, 128, 2, 64, 64, 32), 64), ["D-EXC-SHAPE"]),
+    ("l2_dtype_fp16", _l2_dtype_fp16, ["D-EXC-DTYPE"], "k: expected float32"),
+    ("l2_s_not_div", _l2_s_not_div, ["D-EXC-SHAPE"], "divisible"),
+    ("l2_dk_not_supported", _l2_dk_not_supported, ["D-EXC-SHAPE"], "DK=100 unsupported"),
+    ("l2_chunk16", _l2_chunk16, ["D-EXC-SHAPE"], "chunk_size"),
+    ("l2_a_lastdim_mismatch", _l2_a_lastdim_mismatch, ["D-EXC-SHAPE"], "A last dim"),
+    (
+        "l2_v_shape_mismatch",
+        lambda: _l2_raw(lambda ins: ins.__setitem__(1, torch.randn(1, 128, 2))),
+        ["D-EXC-SHAPE"],
+        "v: expected a 4-dim",
+    ),
+    ("l2_beta_shape_mismatch", lambda: _l2_raw(lambda ins: ins.__setitem__(2, torch.randn(1, 128, 3))), ["D-EXC-SHAPE"], "beta"),
+    (
+        "l2_gk_shape_mismatch",
+        lambda: _l2_raw(lambda ins: ins.__setitem__(3, torch.randn(1, 128, 2, 32))),
+        ["D-EXC-SHAPE"],
+        "gk: expected shape",
+    ),
+    (
+        "l2_dw_shape_mismatch",
+        lambda: _l2_raw(lambda ins: ins.__setitem__(5, torch.randn(1, 128, 2, 32))),
+        ["D-EXC-SHAPE"],
+        "dw: expected shape",
+    ),
+    (
+        "l2_du_shape_mismatch",
+        lambda: _l2_raw(lambda ins: ins.__setitem__(6, torch.randn(1, 128, 2, 32))),
+        ["D-EXC-SHAPE"],
+        "du: expected shape",
+    ),
+    (
+        "l2_dk_shape_mismatch",
+        lambda: _l2_raw(lambda ins: ins.__setitem__(7, torch.randn(1, 128, 2, 32))),
+        ["D-EXC-SHAPE"],
+        "dk: expected shape",
+    ),
+    (
+        "l2_dg_shape_mismatch",
+        lambda: _l2_raw(lambda ins: ins.__setitem__(8, torch.randn(1, 128, 2, 32))),
+        ["D-EXC-SHAPE"],
+        "dg: expected shape",
+    ),
+    ("l2_dv_unsupported", _l2_dv_unsupported, ["D-EXC-SHAPE"], "DV=48 unsupported"),
+    (
+        "l2_batch_mismatch",
+        lambda: _l2_raw(lambda ins: ins.__setitem__(1, torch.randn(2, 128, 2, 64))),
+        ["D-EXC-SHAPE"],
+        "v: expected leading dims",
+    ),
+    (
+        "l2_seq_mismatch",
+        lambda: _l2_raw(lambda ins: ins.__setitem__(4, torch.randn(1, 256, 2, 64))),
+        ["D-EXC-SHAPE"],
+        "A: expected leading dims",
+    ),
+    (
+        "l2_head_mismatch",
+        lambda: _l2_raw(lambda ins: ins.__setitem__(4, torch.randn(1, 128, 3, 64))),
+        ["D-EXC-SHAPE"],
+        "A: expected leading dims",
+    ),
+    ("l2_beta_ndim", lambda: _l2_raw(lambda ins: ins.__setitem__(2, torch.randn(1, 128, 2, 1))), ["D-EXC-SHAPE"], "beta: expected a 3-dim"),
+    (
+        "l2_noncontiguous",
+        lambda: _l2_raw(lambda ins: ins.__setitem__(1, torch.randn(1, 128, 64, 2).transpose(-1, -2))),
+        ["D-EXC-SHAPE"],
+        "v: must be contiguous",
+    ),
+    ("l2_cross_device", _cross_device, ["D-EXC-SHAPE"], "device"),
+    ("l2_all_cpu", _l2_all_cpu, ["D-EXC-SHAPE"], "NPU device"),
+    ("l2_b_zero", _l2_b_zero, ["D-EXC-SHAPE"], "B must be >= 1"),
+    ("l2_s_zero", _l2_s_zero, ["D-EXC-SHAPE"], "S must be >= 1"),
+    ("l2_h_zero", _l2_h_zero, ["D-EXC-SHAPE"], "H must be >= 1"),
 ]
 
 
 def test_wy_fast_bwd_l2():
-    """L2 负向：非法 dtype/shape 必须以 ValueError 拒绝。
+    """L2 负向：非法 dtype/shape/device 必须以 ValueError 拒绝，且错误信息
+    必须命中该用例的预期子串（输入名或错误类别）。
 
-    正确拒绝 = PASS；异常类型不符或静默接受 = 失败（末尾 assert 判定）。
+    正确拒绝且信息匹配 = PASS；静默接受 / 异常类型不符 / 信息不匹配 = 失败
+    （末尾 assert 判定）。
     """
     ok = True
-    for name, fn, _tags in L2_CASES:
+    for name, fn, _tags, expect in L2_CASES:
         try:
             fn()
             torch.npu.synchronize()
             print(f"[BOUNDARY_WARN] l2:{name}: invalid input silently accepted")
             ok = False
         except ValueError as e:
-            print(f"[BOUNDARY_PASS] l2:{name}: correctly rejected (ValueError: {e})")
+            msg = str(e)
+            if expect in msg:
+                print(f"[BOUNDARY_PASS] l2:{name}: correctly rejected (ValueError: {msg})")
+            else:
+                print(f"[BOUNDARY_WARN] l2:{name}: rejected for the wrong reason, expected '{expect}' in message, got: {msg}")
+                ok = False
         except Exception as e:  # noqa: BLE001
             print(f"[BOUNDARY_WARN] l2:{name}: rejected with wrong exception type ({type(e).__name__}: {e})")
             ok = False
@@ -324,48 +555,96 @@ def test_wy_fast_bwd_l2():
 
 
 def _boundary_case(name, mutate, scale=1.0, shift=0.0):
-    """Boundary 单用例：构造合法特殊值输入 → 跑 kernel + golden → 返回 (out, ref)。"""
+    """Boundary 单用例：构造合法特殊值输入 → 跑 kernel + golden → 返回 (out, ref)。
+
+    mutate 修改输入后按真实前向公式重建 A（gk 参与 A 构造，bnd_dbound 的
+    gk=88 必须反映到 A 上）。"""
     B, S, H, DK, DV, chunk = 1, 1024, 2, 128, 128, 64
-    ins = _make_inputs(B, S, H, DK, DV, chunk, seed=zlib.crc32(name.encode()), scale=scale, shift=shift)
-    ins = list(ins)
+    ins = list(_make_inputs(B, S, H, DK, DV, chunk, seed=zlib.crc32(name.encode()), scale=scale, shift=shift))
     mutate(ins)  # 在 CPU 侧注入特殊值（稀疏，保持有限值主体）
+    ins[4] = _make_real_A(ins[0], ins[2], ins[3], chunk)  # 按 mutate 后输入重建 A
     out = wy_fast_bwd(*[t.npu() for t in ins], chunk_size=chunk)
     torch.npu.synchronize()
     ref = golden_wy_fast_bwd(*ins, chunk_size=chunk)
     return out, ref
 
 
+# Boundary 用例分类：
+# - bnd_zero / bnd_dbound 属于正式支持域（0 与 gk=88 都是合法有限 fp32 值，
+#   2^88≈3.09e26 远小于 fp32 最大有限值 3.40e38，可表示）-> 阻塞判定。
+#   gk=88 是扩展数值压力测试点，不是典型上游 KDA gate 值域（正常训练中
+#   gate 累积量级远小于此；上游无显式 gate 上界源码约束）。数值保证的
+#   源码边界：kernel 以 exp(gk*ln2) 计算 2^gk（见 wy_fast_bwd.py），fp32
+#   exp 在 gk*ln2 >~ 88.72（即 gk >~ 128）时上溢为 inf；gk=88 在边界内。
+#   接口层接受任意有限 fp32 输入；输入有限但 gk>~128 或中间乘积超出
+#   fp32 范围时的行为不在数值保证内（GIGO 域）。
+# - bnd_inf / bnd_nan 为诊断性输入：正式输入契约要求有限 fp32 值，
+#   inf/nan 不在正式契约内 -> 非阻塞记录（WARN），不统计为正式通过
 BOUNDARY_CASES = [
-    ("bnd_zero", lambda ins: None, ["D-SPECIAL-ZERO"]),  # 见 runner 内清零
+    ("bnd_zero", lambda ins: None, ["D-SPECIAL-ZERO"], True),  # blocking
     (
         "bnd_inf",
         lambda ins: (
-            ins[0].__setitem__((0, 0, 0, 0), float("inf")),
-            ins[5].__setitem__((0, 1, 0, 1), -float("inf")),
-            ins[6].__setitem__((0, 2, 0, 2), float("inf")),
+            ins[5].__setitem__((0, 0, 0, 0), float("inf")),
+            ins[6].__setitem__((0, 1, 0, 1), -float("inf")),
         ),
         ["D-SPECIAL-INF"],
+        False,  # diagnostic: non-finite input outside the finite-fp32 contract
     ),
     (
         "bnd_nan",
         lambda ins: (
-            ins[0].__setitem__((0, 0, 0, 3), float("nan")),
+            ins[5].__setitem__((0, 0, 0, 3), float("nan")),
             ins[7].__setitem__((0, 1, 0, 4), float("nan")),
         ),
         ["D-SPECIAL-NAN"],
+        False,  # diagnostic: non-finite input outside the finite-fp32 contract
     ),
-    ("bnd_dbound", lambda ins: (ins[3].__setitem__((slice(None), slice(None), slice(None), 0), 88.0),), ["D-SPECIAL-DBOUND"]),
+    (
+        "bnd_dbound",
+        lambda ins: (ins[3].__setitem__((slice(None), slice(None), slice(None), 0), 88.0),),
+        ["D-SPECIAL-DBOUND"],
+        True,  # blocking: 2^88 is representable in fp32; judged by relative error
+    ),
 ]
 
 
+def _check_large_scale(actual, golden, dtype):
+    """Large-magnitude precision check: per-element mixed tolerance
+    |a-g| <= atol + rtol*|g| plus non-finite structure equality. The global
+    max_abs_error_limit of check_precision (1e-2) is a unit-magnitude cap and
+    does not apply to outputs of magnitude 1e21~1e26; the absolute protection
+    here is the per-element atol term plus the matched_ratio gate."""
+    atol, rtol, _, required_ratio = get_precision(dtype)
+    a = actual.detach().cpu().float()
+    g = golden.detach().cpu().float()
+    for m_a, m_g in [
+        (torch.isnan(a), torch.isnan(g)),
+        (torch.isposinf(a), torch.isposinf(g)),
+        (torch.isneginf(a), torch.isneginf(g)),
+    ]:
+        if not torch.equal(m_a, m_g):
+            return False, 0.0, float("inf")
+    finite = torch.isfinite(g)
+    if finite.sum().item() == 0:
+        return True, 1.0, 0.0
+    abs_err = (a[finite] - g[finite]).abs()
+    ratio = (abs_err <= (atol + rtol * g[finite].abs())).float().mean().item()
+    max_abs = abs_err.max().item()
+    return (ratio >= required_ratio), ratio, max_abs
+
+
 def test_wy_fast_bwd_boundary():
-    """Boundary 特殊值（合法输入）：按精度验收标准比对（与 L0/L1 同套 fp32 阈值）。
+    """Boundary 特殊值：正式支持域（bnd_zero/bnd_dbound）阻塞判定，
+    诊断性输入（bnd_inf/bnd_nan）非阻塞。
 
-    精度过 = [BOUNDARY_PASS]，精度不过/异常 = [BOUNDARY_WARN]；非阻塞。
-    gk=88 时 2^gk≈3e26，golden 量级 1e21~1e26 超过 1e-2 绝对误差帽，
-    预期 WARN（门禁尺度限制，非实现缺陷）。"""
+    bnd_dbound 用相对误差口径（_check_large_scale）：输出量级 1e21~1e26，
+    固定 1e-2 绝对帽只适用于单位量级输出。
+    """
+    blocking_ok = True
 
-    def _run(name, tags, mutate):
+    def _run(name, tags, mutate, blocking):
+        nonlocal blocking_ok
         try:
             if name == "bnd_zero":
                 out, ref = _boundary_case(name, lambda ins: None, scale=0.0, shift=0.0)
@@ -373,15 +652,23 @@ def test_wy_fast_bwd_boundary():
                 out, ref = _boundary_case(name, mutate)
             ok = True
             for out_name, act, ref_t in zip(_OUT_NAMES, out, ref):
-                passed, ratio, max_abs = check_precision(act, ref_t, "float32")
+                if name == "bnd_dbound":
+                    passed, ratio, max_abs = _check_large_scale(act, ref_t, "float32")
+                else:
+                    passed, ratio, max_abs = check_precision(act, ref_t, "float32")
                 tag = "PASS" if passed else "WARN"
                 print(f"[BOUNDARY_{tag}] boundary:{name} out={out_name} matched_ratio={ratio:.4f} max_abs={max_abs:.3e}")
                 ok = ok and passed
+            if blocking:
+                blocking_ok = blocking_ok and ok
         except Exception as e:  # noqa: BLE001
             print(f"[BOUNDARY_WARN] boundary:{name} exception: {e}")
+            if blocking:
+                blocking_ok = False
 
-    for name, mutate, tags in BOUNDARY_CASES:
-        _run(name, tags, mutate)
+    for name, mutate, tags, blocking in BOUNDARY_CASES:
+        _run(name, tags, mutate, blocking)
+    assert blocking_ok, "Boundary blocking cases (bnd_zero/bnd_dbound) failed"
 
 
 # ========== 主函数：--level 分发 + 退出码 ==========
@@ -400,7 +687,9 @@ def main():
     if args.level in ("l2", "all"):
         test_wy_fast_bwd_l2()
     if args.level in ("boundary", "all"):
-        test_wy_fast_bwd_boundary()  # Boundary 非阻塞，不参与判定
+        # bnd_zero/bnd_dbound are blocking (asserted inside the function);
+        # bnd_inf/bnd_nan are diagnostic (non-blocking records)
+        test_wy_fast_bwd_boundary()
 
     print("Test Passed!")  # 全部阻塞层通过；据此（退出码 + 该行）判定
     sys.exit(0)
