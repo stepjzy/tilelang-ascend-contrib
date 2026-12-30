@@ -300,6 +300,7 @@ mappings:
   examples_experiment/hadamard_transform/example_hadamard_transform.py: examples_experiment/hadamard_transform/test_example_hadamard_transform.py
 
   # examples_experiment/kda
+  examples_experiment/kda/chunk_bwd_intra.py: examples_experiment/kda/test_chunk_bwd_intra.py
   examples_experiment/kda/wy_fast.py: examples_experiment/kda/test_wy_fast.py
 
   # examples_experiment/random_1d
