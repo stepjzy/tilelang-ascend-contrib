@@ -7,6 +7,9 @@
   dg 比 reverse chunk_local_cumsum(dg2) 后结果。
 - 精度标准：fp32 混合容差 + 双门限（atol 2^-16, rtol 2^-10, max_abs 1e-2,
   ratio >= 0.99），inf/nan 位置结构比对。
+- r9 新增回归（L1 阻塞层）：多 Head 差异化输入（跨 Head 无串扰）、相邻 Head
+  写回隔离（db2 单列写回不越界）、连续槽位复用（对齐缓冲区无残留）、H=1 快
+  路径（r9 的 H=1 分支保留 r7 原实现）。
 - 运行：python test_chunk_bwd_intra.py --level l0（精度收敛）| all（扩展后全量）。
 """
 
@@ -409,10 +412,156 @@ L1_CASES = [
 ]
 
 
+# ============================================================================
+# r9 新增回归（阻塞层，走既有 assert 判定路径，非 print-only）：
+#   1. l1_headwise_diff     多 Head 差异化输入（各 Head 分布/尺度不同，
+#                           验证跨 Head 无串扰）
+#   2. l1_head_isolation    相邻 Head 写回隔离（各 Head beta 强对比，
+#                           验证 db2 单列写回不覆盖相邻 Head 的 4 字节）
+#   3. l1_slot_reuse_chain  连续槽位复用（连续多任务复用 ping-pong 槽位，
+#                           验证对齐缓冲区无残留）
+#   4. l1_h1_fast           H=1 快路径回归（r9 的 H=1 分支保留 r7 原
+#                           紧凑列搬运实现，须继续全过；本轮补充的覆盖）
+# ============================================================================
+def _make_inputs_headwise(B, S, H, DK, chunk_size, seed=0, head_scale=1.0, beta_head_shift=0.0, beta_pos_scale=0.0):
+    """按 Head 差异化构造输入：每个 Head 用独立随机分布并按 (1+h*head_scale)
+    缩放 q/k/g，beta 另加逐 Head 常量 beta_head_shift 与沿 S 的位置周期项
+    beta_pos_scale*(s%3)。任何跨 Head 串扰（beta 列读串头、db2 单列写回越界）
+    都会在对应 Head 上产生远大于容差的误差，被阻塞比对直接抓住。"""
+    gen = torch.Generator().manual_seed(seed)
+    mk = lambda *s: torch.randn(*s, generator=gen, dtype=torch.float32)  # noqa: E731
+    q = torch.zeros(B, S, H, DK, dtype=torch.float32)
+    k = torch.zeros(B, S, H, DK, dtype=torch.float32)
+    g = torch.zeros(B, S, H, DK, dtype=torch.float32)
+    dq = torch.zeros(B, S, H, DK, dtype=torch.float32)
+    dk = torch.zeros(B, S, H, DK, dtype=torch.float32)
+    dg = torch.zeros(B, S, H, DK, dtype=torch.float32)
+    beta = torch.zeros(B, S, H, dtype=torch.float32)
+    for h in range(H):
+        sc = 1.0 + h * head_scale
+        q[:, :, h] = mk(B, S, DK) * sc
+        k[:, :, h] = mk(B, S, DK) * sc
+        g[:, :, h] = mk(B, S, DK) * (0.5 + 0.1 * h)
+        dq[:, :, h] = mk(B, S, DK)
+        dk[:, :, h] = mk(B, S, DK)
+        dg[:, :, h] = mk(B, S, DK)
+        beta[:, :, h] = mk(B, S) + beta_head_shift * h
+    if beta_pos_scale != 0.0:
+        for s in range(S):
+            beta[:, s, :] += beta_pos_scale * (s % 3)
+    dAqk = mk(B, S, H, chunk_size)
+    dAkk = mk(B, S, H, chunk_size)
+    db = mk(B, S, H)
+    return q, k, g, beta, dAqk, dAkk, dq, dk, db, dg
+
+
+def _run_case_inputs(level, name, inputs, chunk_size, block_BC, block_DK):
+    """与 _run_case 相同的比对口径，但输入由调用方预先构造（r9 回归用）。"""
+    q, k, g, beta, dAqk, dAkk, dq, dk, db, dg = inputs
+    ref = golden_chunk_bwd_intra(q, k, g, beta, dAqk, dAkk, dq, dk, db, dg, chunk_size, block_DK)
+    t0 = time.time()
+    out = chunk_bwd_intra_bwd(
+        q.to(DEVICE),
+        k.to(DEVICE),
+        g.to(DEVICE),
+        beta.to(DEVICE),
+        dAqk.to(DEVICE),
+        dAkk.to(DEVICE),
+        dq.to(DEVICE),
+        dk.to(DEVICE),
+        db.to(DEVICE),
+        dg.to(DEVICE),
+        chunk_size=chunk_size,
+        block_BC=block_BC,
+        block_DK=block_DK,
+    )
+    torch.npu.synchronize()
+    sec = time.time() - t0
+    print(f"[INFO] {level}:{name} chunk={chunk_size} bDK={block_DK} ({sec:.1f}s)")
+    return _compare_outputs(level, name, out, ref, db, chunk_size)
+
+
+def _run_l1_specials():
+    """r9 新增回归（阻塞）：四类专用用例走既有 PRECISION_PASS 断言路径。"""
+    ok = True
+
+    def _one(name, builder, *a, **kw):
+        nonlocal ok
+        try:
+            inputs = builder(*a, **kw)
+            ok = _run_case_inputs("l1", name, inputs, kw.get("chunk_size", 64), 16, kw.get("block_DK", 64)) and ok
+        except Exception as e:  # noqa: BLE001
+            print(f"[PRECISION_FAIL] l1:{name} exception: {e}")
+            ok = False
+
+    # 1. 多 Head 差异化输入：H=8 快路径，各 Head 独立分布 + 不同尺度。
+    #    （幅度保持在本套件容差量级内：跨 Head 串扰会产生 O(1) 级误差，
+    #    仍远大于 1e-2 帽，可被阻塞比对直接抓住。）
+    _one(
+        "l1_headwise_diff",
+        _make_inputs_headwise,
+        1,
+        256,
+        8,
+        128,
+        64,
+        seed=zlib.crc32(b"r9_headwise_diff"),
+        head_scale=0.2,
+        beta_head_shift=0.3,
+    )
+    # 2. 相邻 Head 写回隔离：H=8 快路径，beta 逐 Head 常数差异（0.5*h），
+    #    任何 db2 单列写回越过当前 Head 的 4 字节都会被 db 逐 Head 比对抓住
+    #    （相邻 Head 的 db2 值随 k 的逐 Head 缩放而显著不同）。
+    _one(
+        "l1_head_isolation",
+        _make_inputs_headwise,
+        1,
+        128,
+        8,
+        128,
+        64,
+        seed=zlib.crc32(b"r9_head_isolation"),
+        head_scale=0.15,
+        beta_head_shift=0.5,
+    )
+    # 3. 连续槽位复用：S=2048 H=8 -> 256 task / 20 core，每核 12~13 任务、
+    #    ping-pong 槽位复用 >=6 次；beta 沿 S 加 1.0*(s%3) 位置周期项，
+    #    对齐缓冲区/槽位残留会立即产生 O(10) 的误差（远大于 1e-2 帽）。
+    _one(
+        "l1_slot_reuse_chain",
+        _make_inputs_headwise,
+        1,
+        2048,
+        8,
+        128,
+        64,
+        seed=zlib.crc32(b"r9_slot_reuse"),
+        head_scale=0.1,
+        beta_head_shift=0.2,
+        beta_pos_scale=1.0,
+    )
+    # 4. H=1 快路径（r9 的 H=1 分支 = r7 原紧凑列搬运实现）：DK=128 快路径
+    #    门 + H=1，标准随机输入。
+    _one(
+        "l1_h1_fast",
+        _make_inputs_headwise,
+        1,
+        128,
+        1,
+        128,
+        64,
+        seed=zlib.crc32(b"r9_h1_fast"),
+        head_scale=0.0,
+        beta_head_shift=0.0,
+    )
+    return ok
+
+
 def test_chunk_bwd_intra_l1():
     """L1 功能测试：支持域内的参数组合（奇步长 head / DK 中档 / 质数 head /
-    GRID=1 退化 / 四类值域 / chunk32 / block_DK32 / block_BC 语义保留）。
-    阻塞层，失败计入退出码。"""
+    GRID=1 退化 / 四类值域 / chunk32 / block_DK32 / block_BC 语义保留）
+    + r9 新增四类回归（多 Head 差异化 / 相邻 Head 写回隔离 / 连续槽位复用 /
+    H=1 快路径）。阻塞层，失败计入退出码。"""
     ok = True
     for name, B, S, H, DK, cs, bDK, bBC, scale, shift, add_scale, add_shift, beta_shift, _tags in L1_CASES:
         try:
@@ -438,6 +587,7 @@ def test_chunk_bwd_intra_l1():
         except Exception as e:  # noqa: BLE001
             print(f"[PRECISION_FAIL] l1:{name} exception: {e}")
             ok = False
+    ok = _run_l1_specials() and ok
     return ok
 
 

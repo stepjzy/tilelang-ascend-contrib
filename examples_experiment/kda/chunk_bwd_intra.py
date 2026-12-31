@@ -1,46 +1,49 @@
 """chunk_bwd_intra: KDA chunked intra-attention backward on Ascend 910B3.
 
-C1 of Flash run flash_chunk_bwd_intra_r7 (user-specified round): on top of
-the r5 verified deliverable (sha 7c93425e: fixed 20 C/V groups, two AIVs
-per AI core with an explicit vid split, ping-pong GM slots, 8 manual
-cross-core flags, GROUP-AND V->C / BROADCAST C->V, UB-resident raw gates,
-L0C-accumulated dkt, early MTE2 flags, head-priority task mapping), this
-round implements the user scheme (DK128 whole-block merge on the fast
-path, chunk_size=64 / block_DK=64 / DK=128):
+C1 of Flash run flash_chunk_bwd_intra_r9 (user-specified round): on top of
+the r7 verified deliverable (contrib commit 39327b26, sha 83a19dde: the
+DK128 whole-block fast path - four resident [2,32,128] gate buffers, three
+[32,128] temp tiles, 512B-wide-row DMA, three [64,128] transit tiles per
+slot, four full 64x128 GEMMs with L0C-accumulated dkt, narrow db2 reduces,
+batched 128-column write-backs), this round implements the user scheme for
+the H>1 fast path (chunk_size=64 / block_DK=64 / DK=128 / H>1):
 
-  1. DK whole-block merge.  The two internal DK64 slices collapse into one
-     DK128 whole block; the DK slice loop in the fast-path body is gone.
-     The outer block_DK parameter and the two 64-column db2 slices keep
-     their meaning (output layout [NK,B,S,H], NK=2, unchanged).
-  2. Vector-side layout.  Four resident buffers [2,32,128] fp32
-     (q_res/k_res/gexp_res/negexp_res, 2 slots each = 4 x 32 KiB =
-     128 KiB) + three [32,128] fp32 temp tiles (48 KiB) + one [32,64]
-     mask temp tile (8 KiB).  Prep loads q/k/g in one 512B-wide-row move
-     each (128 contiguous fp32), generates the positive/negative gate
-     exponents in place, and builds the three GEMM operands
-     (kneg/qge/kbge, r5 semantics at DK128 whole width).
-  3. Transit and Cube layout.  ws_in/ws_out organized as three [64,128]
-     tiles per slot; the Cube side allocates the matching L1 buffers and
-     three [64,128] L0C accumulators; four full GEMMs (dq_raw, dk_raw,
-     dktq, dktk) run with kL0Size=64, keeping the dkt init=True/False
-     accumulation (PR #2064 pattern).
-  4. Epilogue.  The three temp tiles take and scale dq_raw/dk_raw/dkt
-     (r5 gate-scale semantics); q_res multiplies in place by the scaled
-     dq_raw as dg_a; gexp_res (end of life) holds the db2 product and two
-     "logical width 64, physical row width 128" reduces yield the two
-     original db2 slices (left/right 64 columns, same meaning as the r5
-     two DK64 slices); gexp_res is then reloaded with raw dq for dq2, and
-     reused for the beta broadcast and the dg2 accumulation; negexp_res
-     and q_res (after their last reads) are reloaded with raw dg/dk for
-     the remaining gradient math, with 128-column write-backs
-     (dq2/dk2/dg2 whole-width batched write-backs, the two db2 slices
-     pack/write with their original semantics).
+  1. Explicit [32,8] fp32 aligned UB buffers take over the beta narrow
+     column read and the two db2 narrow column writes that the r7 code ran
+     through the 1D compact-column lowering (copy_gm_to_ub<8,32> +
+     copy_ub_column_unpack per-row masked Duplicates for beta;
+     copy_ub_column_pack + copy_ub_to_gm<8,32> for each db2 slice; each of
+     the three sequences bracketed by three full-pipe barriers).
+  2. beta read: a 2D single-column MTE2 slice (32 rows x 4B valid, GM row
+     stride H) lands the current head's 32 beta values in column 0 of the
+     aligned buffer; a per-AIV byte-offset vector [0,32,...,992] built
+     OUTSIDE the task loop (createvecindex * 32, uint32 reinterpret) feeds
+     one T.tile.gather that extracts the 32 values into the existing
+     beta_res slots; the broadcast consumers stay unchanged.
+  3. db2 write-back: the two DK64 reduce results (summation order
+     unchanged) are each broadcast (axis=1) into their own [32,8] aligned
+     buffer, then a 2D single-column MTE3 slice writes only the current
+     head's 4B per row (GM row stride H) - neighbouring heads are never
+     overwritten.
+  4. UB budget: the three 1024B explicit buffers + the 2x128B offset
+     buffers replace the three 1024B compiler-implicit copy_column_ub
+     scratch buffers; the static layout stays below the 196352B compiler
+     budget.  AUTO_SYNC is kept; no manual deletion of producer-consumer
+     syncs.
+  5. H=1 keeps the r7 original compact-column beta/db2 code byte-for-byte
+     (with H=1 the db2 column stride collapses to a contiguous slab and
+     copy_ub_to_gm's flat packed form would reinterpret the 32B-slotted
+     aligned buffer as contiguous fp32, the cross-head corruption hazard
+     the user excluded).
 
-Hard constraints kept: every gradient's mathematical definition and fp32
-summation order identical to r5 (only the loop structure changes); no new
-GM transit, no compiler changes, AUTO_SYNC kept; the r5 general fallback
-path is preserved byte-for-byte for non-fast configurations (all existing
-non-fast-path layered tests keep passing through the r5 general body).
+Hard constraints kept: Cube implementation, all four GEMMs, fp32 precision,
+BSHD interface, dual AIV, 2-slot pipeline and the cross-core flag protocol
+unchanged; every gradient's mathematical definition and fp32 summation
+order identical to r7 (the db2 reduces sum the same 64 columns each in the
+same sequence; only the beta/db2 narrow-column transport changes form);
+no new GM transit, no compiler changes, AUTO_SYNC kept; the r5 general
+fallback path is preserved byte-for-byte for non-fast configurations and
+H=1 keeps the r7 fast-path body byte-for-byte.
 
 All fp32; BSHD layout and chunk_bwd_intra_bwd signature/semantics/out_idx
 unchanged; L2 ValueError rejection semantics unchanged.  No compiler source
@@ -142,6 +145,14 @@ def _fused(B, S, H, DK, chunk_size=64, block_BC=16, block_DK=64):
     # r5 fast-path gate: the UB-resident plan is sized for chunk64 / DK64
     # / DK128 (NK = 2).  Everything else keeps the r4 general body.
     fast = chunk_size == 64 and block_DK == 64 and DK == 128
+    # r9 aligned-buffer scheme gate (user): the explicit [32,8] beta/db2
+    # aligned buffers and their 2D single-column MTE2/MTE3 slices apply
+    # ONLY on the H>1 fast path.  H=1 keeps the r7 original compact-column
+    # beta/db2 code byte-for-byte: with H=1 the db2 column stride collapses
+    # to a contiguous slab and the copy_ub_to_gm helper's flat packed form
+    # would reinterpret the 32B-slotted aligned buffer as 32 contiguous
+    # fp32 (cross-head corruption), exactly the hazard the user excluded.
+    aligned = fast and H > 1
     if fast:
         # r7 DK whole-block merge: one [BT, DK] transit tile per operand
         # (3 input + 3 output tiles per slot, whole DK width = 128).
@@ -258,116 +269,268 @@ def _fused(B, S, H, DK, chunk_size=64, block_BC=16, block_DK=64):
                         # FIX: cube wrote all fragments of the output slot
                         T.set_cross_flag("FIX", OUT_READY + slot)
 
-                with T.Scope("V"):
-                    T.copy(Msk[vid * (BC * BT // 8) : vid * (BC * BT // 8) + BC * BT // 8], msk_bits)
-                    # One loop of t_count+1 iterations: iteration t runs the
-                    # prep of task t (t < t_count) and the epilogue of task
-                    # t-1 (t >= 1), keeping the mandated overlap order.
-                    for t in T.serial(t_count + 1):
-                        if t < t_count:
-                            slot = t % NSLOT
-                            if t >= NSLOT:
-                                T.wait_cross_flag(IN_FREE + slot)
-                            task = cid + t * CORES
-                            bh = task % H
-                            i_t = (task // H) % NT
-                            bb = task // (H * NT)
-                            s0 = i_t * BT
-                            r0 = vid * BC
-                            # masked dA half tiles: once per task
-                            T.copy(dAqk[bb, s0 + r0 : s0 + r0 + BC, bh, 0:BT], msk_tile)
-                            T.tile.select(msk_tile, msk_bits, msk_tile, 0.0, "VSEL_TENSOR_SCALAR_MODE")
-                            T.copy(msk_tile, ws_maqk[cid * NSLOT + slot, r0 : r0 + BC, 0:BT])
-                            T.copy(dAkk[bb, s0 + r0 : s0 + r0 + BC, bh, 0:BT], msk_tile)
-                            T.tile.select(msk_tile, msk_bits, msk_tile, 0.0, "VSEL_TENSOR_SCALAR_MODE")
-                            T.copy(msk_tile, ws_makk[cid * NSLOT + slot, r0 : r0 + BC, 0:BT])
-                            # beta: resident per slot; broadcast kept in ta for
-                            # the kbge operand (r5 t3 role).
-                            T.copy(beta[bb, s0 + r0 : s0 + r0 + BC, bh], beta_res[slot * BC : slot * BC + BC])
-                            T.tile.broadcast(ta, beta_res[slot * BC : slot * BC + BC], axis=1)
-                            # r7 DK whole block: one 512B-wide-row move per
-                            # input (128 contiguous fp32 along the DK axis).
-                            T.copy(q[bb, s0 + r0 : s0 + r0 + BC, bh, 0:DK], q_res[slot, 0:BC, 0:DK])
-                            T.copy(k[bb, s0 + r0 : s0 + r0 + BC, bh, 0:DK], k_res[slot, 0:BC, 0:DK])
-                            T.copy(g[bb, s0 + r0 : s0 + r0 + BC, bh, 0:DK], gexp_res[slot, 0:BC, 0:DK])
-                            # in-place gate exponents (r6 pattern): gexp =
-                            # exp(g*ln2), negexp = exp(-g*ln2) built from the
-                            # SAME pre-Exp scaled value as r5 (bit-identical).
-                            T.tile.mul(gexp_res[slot, 0:BC, 0:DK], gexp_res[slot, 0:BC, 0:DK], LN2)
-                            T.tile.mul(negexp_res[slot, 0:BC, 0:DK], gexp_res[slot, 0:BC, 0:DK], -1.0)
-                            T.tile.exp(gexp_res[slot, 0:BC, 0:DK], gexp_res[slot, 0:BC, 0:DK])
-                            T.tile.exp(negexp_res[slot, 0:BC, 0:DK], negexp_res[slot, 0:BC, 0:DK])
-                            # three GEMM operands at DK128 whole width
-                            # (kneg / qge / kbge, r5 semantics):
-                            T.tile.mul(tb, k_res[slot, 0:BC, 0:DK], negexp_res[slot, 0:BC, 0:DK])
-                            T.copy(tb, ws_in[(cid * NSLOT + slot) * NTILE_IN + 0, r0 : r0 + BC, 0:DK])
-                            T.tile.mul(tc, q_res[slot, 0:BC, 0:DK], gexp_res[slot, 0:BC, 0:DK])
-                            T.copy(tc, ws_in[(cid * NSLOT + slot) * NTILE_IN + 1, r0 : r0 + BC, 0:DK])
-                            T.tile.mul(tb, k_res[slot, 0:BC, 0:DK], ta)
-                            T.tile.mul(tb, tb, gexp_res[slot, 0:BC, 0:DK])
-                            T.copy(tb, ws_in[(cid * NSLOT + slot) * NTILE_IN + 2, r0 : r0 + BC, 0:DK])
-                            T.set_cross_flag("MTE3", IN_READY + slot)
+                if aligned:
+                    # r9 explicit [32,8] fp32 aligned buffers (1024B each,
+                    # 32B physical rows) replace the three compiler-implicit
+                    # copy_column_ub scratch buffers that the 1D compact
+                    # column path allocated (and the per-row
+                    # GetValue/Duplicate pack/unpack sequences + forced
+                    # PIPE_ALL brackets it emitted).  beta_aligned carries
+                    # the current head's 32 beta values in column 0;
+                    # db2l/db2r_aligned carry the two DK64 reduce results
+                    # broadcast across the rows.  idx/off_u32 hold the
+                    # per-AIV byte-offset vector [0,32,...,992] for the
+                    # beta gather (r8 gather+createvecindex precedent).
+                    beta_aligned = T.alloc_ub((BC, 8), "float32")
+                    db2l_aligned = T.alloc_ub((BC, 8), "float32")
+                    db2r_aligned = T.alloc_ub((BC, 8), "float32")
+                    idx = T.alloc_ub((BC,), "int32")
+                    off_u32 = T.alloc_ub((BC,), "uint32")
+                    with T.Scope("V"):
+                        T.copy(Msk[vid * (BC * BT // 8) : vid * (BC * BT // 8) + BC * BT // 8], msk_bits)
+                        # r9 byte offsets [0, 32, ..., 992] built ONCE per
+                        # AIV (outside the task loop): CreateVecIndex[0..31] *
+                        # 32, reinterpreted to uint32.  The gather's element
+                        # index is (base + off[i]) / elem_size = 8i, i.e.
+                        # column 0 of each 32B row of beta_aligned.
+                        T.tile.createvecindex(idx, 0)
+                        T.tile.mul(idx, idx, 32)
+                        T.reinterpretcast(off_u32, idx, "uint32_t")
+                        # One loop of t_count+1 iterations: iteration t runs the
+                        # prep of task t (t < t_count) and the epilogue of task
+                        # t-1 (t >= 1), keeping the mandated overlap order.
+                        for t in T.serial(t_count + 1):
+                            if t < t_count:
+                                slot = t % NSLOT
+                                if t >= NSLOT:
+                                    T.wait_cross_flag(IN_FREE + slot)
+                                task = cid + t * CORES
+                                bh = task % H
+                                i_t = (task // H) % NT
+                                bb = task // (H * NT)
+                                s0 = i_t * BT
+                                r0 = vid * BC
+                                # masked dA half tiles: once per task
+                                T.copy(dAqk[bb, s0 + r0 : s0 + r0 + BC, bh, 0:BT], msk_tile)
+                                T.tile.select(msk_tile, msk_bits, msk_tile, 0.0, "VSEL_TENSOR_SCALAR_MODE")
+                                T.copy(msk_tile, ws_maqk[cid * NSLOT + slot, r0 : r0 + BC, 0:BT])
+                                T.copy(dAkk[bb, s0 + r0 : s0 + r0 + BC, bh, 0:BT], msk_tile)
+                                T.tile.select(msk_tile, msk_bits, msk_tile, 0.0, "VSEL_TENSOR_SCALAR_MODE")
+                                T.copy(msk_tile, ws_makk[cid * NSLOT + slot, r0 : r0 + BC, 0:BT])
+                                # beta: resident per slot; broadcast kept in ta for
+                                # the kbge operand (r5 t3 role).
+                                # r9 beta read: a 2D single-column MTE2 slice
+                                # (32 rows x 4B valid, GM row stride H) lands
+                                # the current head's 32 beta values in column
+                                # 0 of the aligned buffer; one gather with the
+                                # pre-built byte offsets then extracts them
+                                # into beta_res (r8 gather precedent).
+                                T.copy(beta[bb, s0 + r0 : s0 + r0 + BC, bh : bh + 1], beta_aligned[0:BC, 0:1])
+                                T.tile.gather(beta_res[slot * BC : slot * BC + BC], beta_aligned, off_u32, 0)
+                                T.tile.broadcast(ta, beta_res[slot * BC : slot * BC + BC], axis=1)
+                                # r7 DK whole block: one 512B-wide-row move per
+                                # input (128 contiguous fp32 along the DK axis).
+                                T.copy(q[bb, s0 + r0 : s0 + r0 + BC, bh, 0:DK], q_res[slot, 0:BC, 0:DK])
+                                T.copy(k[bb, s0 + r0 : s0 + r0 + BC, bh, 0:DK], k_res[slot, 0:BC, 0:DK])
+                                T.copy(g[bb, s0 + r0 : s0 + r0 + BC, bh, 0:DK], gexp_res[slot, 0:BC, 0:DK])
+                                # in-place gate exponents (r6 pattern): gexp =
+                                # exp(g*ln2), negexp = exp(-g*ln2) built from the
+                                # SAME pre-Exp scaled value as r5 (bit-identical).
+                                T.tile.mul(gexp_res[slot, 0:BC, 0:DK], gexp_res[slot, 0:BC, 0:DK], LN2)
+                                T.tile.mul(negexp_res[slot, 0:BC, 0:DK], gexp_res[slot, 0:BC, 0:DK], -1.0)
+                                T.tile.exp(gexp_res[slot, 0:BC, 0:DK], gexp_res[slot, 0:BC, 0:DK])
+                                T.tile.exp(negexp_res[slot, 0:BC, 0:DK], negexp_res[slot, 0:BC, 0:DK])
+                                # three GEMM operands at DK128 whole width
+                                # (kneg / qge / kbge, r5 semantics):
+                                T.tile.mul(tb, k_res[slot, 0:BC, 0:DK], negexp_res[slot, 0:BC, 0:DK])
+                                T.copy(tb, ws_in[(cid * NSLOT + slot) * NTILE_IN + 0, r0 : r0 + BC, 0:DK])
+                                T.tile.mul(tc, q_res[slot, 0:BC, 0:DK], gexp_res[slot, 0:BC, 0:DK])
+                                T.copy(tc, ws_in[(cid * NSLOT + slot) * NTILE_IN + 1, r0 : r0 + BC, 0:DK])
+                                T.tile.mul(tb, k_res[slot, 0:BC, 0:DK], ta)
+                                T.tile.mul(tb, tb, gexp_res[slot, 0:BC, 0:DK])
+                                T.copy(tb, ws_in[(cid * NSLOT + slot) * NTILE_IN + 2, r0 : r0 + BC, 0:DK])
+                                T.set_cross_flag("MTE3", IN_READY + slot)
 
-                        if t >= 1:
-                            oslot = (t - 1) % NSLOT
-                            T.wait_cross_flag(OUT_READY + oslot)
-                            task_e = cid + (t - 1) * CORES
-                            bh_e = task_e % H
-                            i_te = (task_e // H) % NT
-                            bb_e = task_e // (H * NT)
-                            s0e = i_te * BT
-                            r0e = vid * BC
-                            obase = (cid * NSLOT + oslot) * NTILE_OUT
-                            # three ws_out fragments at whole DK width
-                            T.copy(ws_out[obase + 0, r0e : r0e + BC, 0:DK], ta)
-                            T.copy(ws_out[obase + 1, r0e : r0e + BC, 0:DK], tb)
-                            T.copy(ws_out[obase + 2, r0e : r0e + BC, 0:DK], tc)
-                            # gate scale (r5 semantics): ta = dq_raw*gexp,
-                            # tb = dk_raw*gexp, tc = dkt*negexp (dkt_s)
-                            T.tile.mul(ta, ta, gexp_res[oslot, 0:BC, 0:DK])
-                            T.tile.mul(tb, tb, gexp_res[oslot, 0:BC, 0:DK])
-                            T.tile.mul(tc, tc, negexp_res[oslot, 0:BC, 0:DK])
-                            # dg_a: q_res in place (q's last read of this slot)
-                            T.tile.mul(q_res[oslot, 0:BC, 0:DK], q_res[oslot, 0:BC, 0:DK], ta)
-                            # db2 product into gexp_res (gexp's last read was
-                            # the gate scale above): dk_raw*gexp * k
-                            T.tile.mul(gexp_res[oslot, 0:BC, 0:DK], tb, k_res[oslot, 0:BC, 0:DK])
-                            # two narrow row-reduces: logical width 64 over a
-                            # physical row of 128 fp32 (left / right DK64
-                            # slices, r5 two-slice db2 semantics)
-                            T.reduce_sum(gexp_res[oslot, 0:BC, 0:64], db_r, dim=1, clear=True)
-                            T.copy(db_r, db2[0, bb_e, s0e + r0e : s0e + r0e + BC, bh_e])
-                            T.reduce_sum(gexp_res[oslot, 0:BC, 64:DK], db_r, dim=1, clear=True)
-                            T.copy(db_r, db2[1, bb_e, s0e + r0e : s0e + r0e + BC, bh_e])
-                            # dq2: gexp_res reloaded with raw dq (512B rows)
-                            T.copy(dq[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK], gexp_res[oslot, 0:BC, 0:DK])
-                            T.tile.add(ta, ta, gexp_res[oslot, 0:BC, 0:DK])
-                            # beta broadcast into gexp_res; dk2b in tb
-                            T.tile.broadcast(gexp_res[oslot, 0:BC, 0:DK], beta_res[oslot * BC : oslot * BC + BC], axis=1)
-                            T.tile.mul(tb, tb, gexp_res[oslot, 0:BC, 0:DK])
-                            # negexp_res reloaded with raw dg (negexp's last
-                            # read was the tc gate scale above)
-                            T.copy(dg[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK], negexp_res[oslot, 0:BC, 0:DK])
-                            # dg2 in gexp_res: (dk2b - dkt_s)*k + dg_a + dg
-                            # (r5 summation order kept)
-                            T.tile.sub(gexp_res[oslot, 0:BC, 0:DK], tb, tc)
-                            T.tile.mul(gexp_res[oslot, 0:BC, 0:DK], gexp_res[oslot, 0:BC, 0:DK], k_res[oslot, 0:BC, 0:DK])
-                            T.tile.add(gexp_res[oslot, 0:BC, 0:DK], gexp_res[oslot, 0:BC, 0:DK], q_res[oslot, 0:BC, 0:DK])
-                            T.tile.add(gexp_res[oslot, 0:BC, 0:DK], gexp_res[oslot, 0:BC, 0:DK], negexp_res[oslot, 0:BC, 0:DK])
-                            # q_res reloaded with raw dk (q_res's last read was
-                            # the dg_a operand above)
-                            T.copy(dk[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK], q_res[oslot, 0:BC, 0:DK])
-                            # dk2 in tb: dk2b + dk + dkt_s (r5 order kept)
-                            T.tile.add(tb, tb, q_res[oslot, 0:BC, 0:DK])
-                            T.tile.add(tb, tb, tc)
-                            # batched 128-column write-backs
-                            T.copy(ta, dq2[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK])
-                            T.copy(gexp_res[oslot, 0:BC, 0:DK], dg2[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK])
-                            T.copy(tb, dk2[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK])
-                            # r5 early OUT_FREE: right after the LAST result
-                            # GM->UB read (MTE2 on the AIV), before the
-                            # epilogue vector compute finishes.
-                            T.set_cross_flag("MTE2", OUT_FREE + oslot)
+                            if t >= 1:
+                                oslot = (t - 1) % NSLOT
+                                T.wait_cross_flag(OUT_READY + oslot)
+                                task_e = cid + (t - 1) * CORES
+                                bh_e = task_e % H
+                                i_te = (task_e // H) % NT
+                                bb_e = task_e // (H * NT)
+                                s0e = i_te * BT
+                                r0e = vid * BC
+                                obase = (cid * NSLOT + oslot) * NTILE_OUT
+                                # three ws_out fragments at whole DK width
+                                T.copy(ws_out[obase + 0, r0e : r0e + BC, 0:DK], ta)
+                                T.copy(ws_out[obase + 1, r0e : r0e + BC, 0:DK], tb)
+                                T.copy(ws_out[obase + 2, r0e : r0e + BC, 0:DK], tc)
+                                # gate scale (r5 semantics): ta = dq_raw*gexp,
+                                # tb = dk_raw*gexp, tc = dkt*negexp (dkt_s)
+                                T.tile.mul(ta, ta, gexp_res[oslot, 0:BC, 0:DK])
+                                T.tile.mul(tb, tb, gexp_res[oslot, 0:BC, 0:DK])
+                                T.tile.mul(tc, tc, negexp_res[oslot, 0:BC, 0:DK])
+                                # dg_a: q_res in place (q's last read of this slot)
+                                T.tile.mul(q_res[oslot, 0:BC, 0:DK], q_res[oslot, 0:BC, 0:DK], ta)
+                                # db2 product into gexp_res (gexp's last read was
+                                # the gate scale above): dk_raw*gexp * k
+                                T.tile.mul(gexp_res[oslot, 0:BC, 0:DK], tb, k_res[oslot, 0:BC, 0:DK])
+                                # two narrow row-reduces: logical width 64 over a
+                                # physical row of 128 fp32 (left / right DK64
+                                # slices, r5 two-slice db2 semantics)
+                                T.reduce_sum(gexp_res[oslot, 0:BC, 0:64], db_r, dim=1, clear=True)
+                                # r9 db2 left-slice write: broadcast the 32
+                                # reduce results across the [32,8] aligned
+                                # buffer, then a 2D single-column MTE3 slice
+                                # writes only the current head's 4B per row
+                                # (GM row stride H) - neighbouring heads are
+                                # never touched.  The 64-column summation
+                                # order of the reduce is unchanged.
+                                T.tile.broadcast(db2l_aligned, db_r, axis=1)
+                                T.copy(db2l_aligned[0:BC, 0:1], db2[0, bb_e, s0e + r0e : s0e + r0e + BC, bh_e])
+                                T.reduce_sum(gexp_res[oslot, 0:BC, 64:DK], db_r, dim=1, clear=True)
+                                T.tile.broadcast(db2r_aligned, db_r, axis=1)
+                                T.copy(db2r_aligned[0:BC, 0:1], db2[1, bb_e, s0e + r0e : s0e + r0e + BC, bh_e])
+                                # dq2: gexp_res reloaded with raw dq (512B rows)
+                                T.copy(dq[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK], gexp_res[oslot, 0:BC, 0:DK])
+                                T.tile.add(ta, ta, gexp_res[oslot, 0:BC, 0:DK])
+                                # beta broadcast into gexp_res; dk2b in tb
+                                T.tile.broadcast(gexp_res[oslot, 0:BC, 0:DK], beta_res[oslot * BC : oslot * BC + BC], axis=1)
+                                T.tile.mul(tb, tb, gexp_res[oslot, 0:BC, 0:DK])
+                                # negexp_res reloaded with raw dg (negexp's last
+                                # read was the tc gate scale above)
+                                T.copy(dg[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK], negexp_res[oslot, 0:BC, 0:DK])
+                                # dg2 in gexp_res: (dk2b - dkt_s)*k + dg_a + dg
+                                # (r5 summation order kept)
+                                T.tile.sub(gexp_res[oslot, 0:BC, 0:DK], tb, tc)
+                                T.tile.mul(gexp_res[oslot, 0:BC, 0:DK], gexp_res[oslot, 0:BC, 0:DK], k_res[oslot, 0:BC, 0:DK])
+                                T.tile.add(gexp_res[oslot, 0:BC, 0:DK], gexp_res[oslot, 0:BC, 0:DK], q_res[oslot, 0:BC, 0:DK])
+                                T.tile.add(gexp_res[oslot, 0:BC, 0:DK], gexp_res[oslot, 0:BC, 0:DK], negexp_res[oslot, 0:BC, 0:DK])
+                                # q_res reloaded with raw dk (q_res's last read was
+                                # the dg_a operand above)
+                                T.copy(dk[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK], q_res[oslot, 0:BC, 0:DK])
+                                # dk2 in tb: dk2b + dk + dkt_s (r5 order kept)
+                                T.tile.add(tb, tb, q_res[oslot, 0:BC, 0:DK])
+                                T.tile.add(tb, tb, tc)
+                                # batched 128-column write-backs
+                                T.copy(ta, dq2[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK])
+                                T.copy(gexp_res[oslot, 0:BC, 0:DK], dg2[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK])
+                                T.copy(tb, dk2[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK])
+                                # r5 early OUT_FREE: right after the LAST result
+                                # GM->UB read (MTE2 on the AIV), before the
+                                # epilogue vector compute finishes.
+                                T.set_cross_flag("MTE2", OUT_FREE + oslot)
+                else:
+                    with T.Scope("V"):
+                        T.copy(Msk[vid * (BC * BT // 8) : vid * (BC * BT // 8) + BC * BT // 8], msk_bits)
+                        # One loop of t_count+1 iterations: iteration t runs the
+                        # prep of task t (t < t_count) and the epilogue of task
+                        # t-1 (t >= 1), keeping the mandated overlap order.
+                        for t in T.serial(t_count + 1):
+                            if t < t_count:
+                                slot = t % NSLOT
+                                if t >= NSLOT:
+                                    T.wait_cross_flag(IN_FREE + slot)
+                                task = cid + t * CORES
+                                bh = task % H
+                                i_t = (task // H) % NT
+                                bb = task // (H * NT)
+                                s0 = i_t * BT
+                                r0 = vid * BC
+                                # masked dA half tiles: once per task
+                                T.copy(dAqk[bb, s0 + r0 : s0 + r0 + BC, bh, 0:BT], msk_tile)
+                                T.tile.select(msk_tile, msk_bits, msk_tile, 0.0, "VSEL_TENSOR_SCALAR_MODE")
+                                T.copy(msk_tile, ws_maqk[cid * NSLOT + slot, r0 : r0 + BC, 0:BT])
+                                T.copy(dAkk[bb, s0 + r0 : s0 + r0 + BC, bh, 0:BT], msk_tile)
+                                T.tile.select(msk_tile, msk_bits, msk_tile, 0.0, "VSEL_TENSOR_SCALAR_MODE")
+                                T.copy(msk_tile, ws_makk[cid * NSLOT + slot, r0 : r0 + BC, 0:BT])
+                                # beta: resident per slot; broadcast kept in ta for
+                                # the kbge operand (r5 t3 role).
+                                T.copy(beta[bb, s0 + r0 : s0 + r0 + BC, bh], beta_res[slot * BC : slot * BC + BC])
+                                T.tile.broadcast(ta, beta_res[slot * BC : slot * BC + BC], axis=1)
+                                # r7 DK whole block: one 512B-wide-row move per
+                                # input (128 contiguous fp32 along the DK axis).
+                                T.copy(q[bb, s0 + r0 : s0 + r0 + BC, bh, 0:DK], q_res[slot, 0:BC, 0:DK])
+                                T.copy(k[bb, s0 + r0 : s0 + r0 + BC, bh, 0:DK], k_res[slot, 0:BC, 0:DK])
+                                T.copy(g[bb, s0 + r0 : s0 + r0 + BC, bh, 0:DK], gexp_res[slot, 0:BC, 0:DK])
+                                # in-place gate exponents (r6 pattern): gexp =
+                                # exp(g*ln2), negexp = exp(-g*ln2) built from the
+                                # SAME pre-Exp scaled value as r5 (bit-identical).
+                                T.tile.mul(gexp_res[slot, 0:BC, 0:DK], gexp_res[slot, 0:BC, 0:DK], LN2)
+                                T.tile.mul(negexp_res[slot, 0:BC, 0:DK], gexp_res[slot, 0:BC, 0:DK], -1.0)
+                                T.tile.exp(gexp_res[slot, 0:BC, 0:DK], gexp_res[slot, 0:BC, 0:DK])
+                                T.tile.exp(negexp_res[slot, 0:BC, 0:DK], negexp_res[slot, 0:BC, 0:DK])
+                                # three GEMM operands at DK128 whole width
+                                # (kneg / qge / kbge, r5 semantics):
+                                T.tile.mul(tb, k_res[slot, 0:BC, 0:DK], negexp_res[slot, 0:BC, 0:DK])
+                                T.copy(tb, ws_in[(cid * NSLOT + slot) * NTILE_IN + 0, r0 : r0 + BC, 0:DK])
+                                T.tile.mul(tc, q_res[slot, 0:BC, 0:DK], gexp_res[slot, 0:BC, 0:DK])
+                                T.copy(tc, ws_in[(cid * NSLOT + slot) * NTILE_IN + 1, r0 : r0 + BC, 0:DK])
+                                T.tile.mul(tb, k_res[slot, 0:BC, 0:DK], ta)
+                                T.tile.mul(tb, tb, gexp_res[slot, 0:BC, 0:DK])
+                                T.copy(tb, ws_in[(cid * NSLOT + slot) * NTILE_IN + 2, r0 : r0 + BC, 0:DK])
+                                T.set_cross_flag("MTE3", IN_READY + slot)
+
+                            if t >= 1:
+                                oslot = (t - 1) % NSLOT
+                                T.wait_cross_flag(OUT_READY + oslot)
+                                task_e = cid + (t - 1) * CORES
+                                bh_e = task_e % H
+                                i_te = (task_e // H) % NT
+                                bb_e = task_e // (H * NT)
+                                s0e = i_te * BT
+                                r0e = vid * BC
+                                obase = (cid * NSLOT + oslot) * NTILE_OUT
+                                # three ws_out fragments at whole DK width
+                                T.copy(ws_out[obase + 0, r0e : r0e + BC, 0:DK], ta)
+                                T.copy(ws_out[obase + 1, r0e : r0e + BC, 0:DK], tb)
+                                T.copy(ws_out[obase + 2, r0e : r0e + BC, 0:DK], tc)
+                                # gate scale (r5 semantics): ta = dq_raw*gexp,
+                                # tb = dk_raw*gexp, tc = dkt*negexp (dkt_s)
+                                T.tile.mul(ta, ta, gexp_res[oslot, 0:BC, 0:DK])
+                                T.tile.mul(tb, tb, gexp_res[oslot, 0:BC, 0:DK])
+                                T.tile.mul(tc, tc, negexp_res[oslot, 0:BC, 0:DK])
+                                # dg_a: q_res in place (q's last read of this slot)
+                                T.tile.mul(q_res[oslot, 0:BC, 0:DK], q_res[oslot, 0:BC, 0:DK], ta)
+                                # db2 product into gexp_res (gexp's last read was
+                                # the gate scale above): dk_raw*gexp * k
+                                T.tile.mul(gexp_res[oslot, 0:BC, 0:DK], tb, k_res[oslot, 0:BC, 0:DK])
+                                # two narrow row-reduces: logical width 64 over a
+                                # physical row of 128 fp32 (left / right DK64
+                                # slices, r5 two-slice db2 semantics)
+                                T.reduce_sum(gexp_res[oslot, 0:BC, 0:64], db_r, dim=1, clear=True)
+                                T.copy(db_r, db2[0, bb_e, s0e + r0e : s0e + r0e + BC, bh_e])
+                                T.reduce_sum(gexp_res[oslot, 0:BC, 64:DK], db_r, dim=1, clear=True)
+                                T.copy(db_r, db2[1, bb_e, s0e + r0e : s0e + r0e + BC, bh_e])
+                                # dq2: gexp_res reloaded with raw dq (512B rows)
+                                T.copy(dq[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK], gexp_res[oslot, 0:BC, 0:DK])
+                                T.tile.add(ta, ta, gexp_res[oslot, 0:BC, 0:DK])
+                                # beta broadcast into gexp_res; dk2b in tb
+                                T.tile.broadcast(gexp_res[oslot, 0:BC, 0:DK], beta_res[oslot * BC : oslot * BC + BC], axis=1)
+                                T.tile.mul(tb, tb, gexp_res[oslot, 0:BC, 0:DK])
+                                # negexp_res reloaded with raw dg (negexp's last
+                                # read was the tc gate scale above)
+                                T.copy(dg[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK], negexp_res[oslot, 0:BC, 0:DK])
+                                # dg2 in gexp_res: (dk2b - dkt_s)*k + dg_a + dg
+                                # (r5 summation order kept)
+                                T.tile.sub(gexp_res[oslot, 0:BC, 0:DK], tb, tc)
+                                T.tile.mul(gexp_res[oslot, 0:BC, 0:DK], gexp_res[oslot, 0:BC, 0:DK], k_res[oslot, 0:BC, 0:DK])
+                                T.tile.add(gexp_res[oslot, 0:BC, 0:DK], gexp_res[oslot, 0:BC, 0:DK], q_res[oslot, 0:BC, 0:DK])
+                                T.tile.add(gexp_res[oslot, 0:BC, 0:DK], gexp_res[oslot, 0:BC, 0:DK], negexp_res[oslot, 0:BC, 0:DK])
+                                # q_res reloaded with raw dk (q_res's last read was
+                                # the dg_a operand above)
+                                T.copy(dk[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK], q_res[oslot, 0:BC, 0:DK])
+                                # dk2 in tb: dk2b + dk + dkt_s (r5 order kept)
+                                T.tile.add(tb, tb, q_res[oslot, 0:BC, 0:DK])
+                                T.tile.add(tb, tb, tc)
+                                # batched 128-column write-backs
+                                T.copy(ta, dq2[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK])
+                                T.copy(gexp_res[oslot, 0:BC, 0:DK], dg2[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK])
+                                T.copy(tb, dk2[bb_e, s0e + r0e : s0e + r0e + BC, bh_e, 0:DK])
+                                # r5 early OUT_FREE: right after the LAST result
+                                # GM->UB read (MTE2 on the AIV), before the
+                                # epilogue vector compute finishes.
+                                T.set_cross_flag("MTE2", OUT_FREE + oslot)
             else:
                 # ---------------- r4 general path (non-fast configs) --------
                 # Identical to the r4 verified body (sha 33244041) except the
